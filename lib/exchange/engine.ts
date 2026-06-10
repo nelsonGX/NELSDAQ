@@ -14,50 +14,48 @@ import type {
   PlaceOrderInput,
   PlaceOrderResult,
   Position,
+  Side,
 } from "./types";
-
-// ---------------------------------------------------------------------------
-// Leveraged perpetuals engine.
-//
-// Nothing is minted: a market is just a price. To take a position both sides post
-// real cash collateral, and PnL only ever moves between longs and shorts. Because
-// long open-interest always equals short open-interest, the system is zero-sum.
-//
-// Invariant (checked by the self-test): outside of top-up/cash-out,
-//   Σ free cash  +  Σ position.equity  +  insurance_fund.balance   is constant.
-//
-// It holds because every operation only *moves* credits between those buckets:
-//   open      free cash → position.equity
-//   mark-to-market   redistributes equity between positions (nets to zero)
-//   close     position.equity → free cash
-//   liquidation  forfeited equity → insurance fund (or fund/haircut covers a gap)
-//
-// Everything below runs inside one synchronous SQLite transaction per order, so
-// matching + liquidation are atomic.
-// ---------------------------------------------------------------------------
 
 export class ExchangeError extends Error {}
 
-const sign = (n: number): Dir => (n >= 0 ? 1 : -1);
+const HOUSE_SUB = "__NELSDAQ_HOUSE__";
+const now = () => Date.now();
 
-// --- insurance fund ---
-function fundBalance(): number {
-  return (db.prepare("SELECT balance FROM insurance_fund WHERE id = 1").get() as {
-    balance: number;
-  }).balance;
+function sign(n: number): Dir {
+  return n >= 0 ? 1 : -1;
 }
+
+function sideDir(side: Side): Dir {
+  return side === "BUY" ? 1 : -1;
+}
+
+function opposite(side: Side): Side {
+  return side === "BUY" ? "SELL" : "BUY";
+}
+
+function ensureHouse(): void {
+  db.prepare(
+    `INSERT OR IGNORE INTO users (sub, username, global_name, avatar, discord_id, created_at)
+     VALUES (?, 'NELSDAQ', 'NELSDAQ House', NULL, NULL, ?)`
+  ).run(HOUSE_SUB, now());
+  db.prepare(
+    "INSERT OR IGNORE INTO balances (user_sub, cash) VALUES (?, 0)"
+  ).run(HOUSE_SUB);
+}
+
 function addFund(delta: number): void {
-  db.prepare("UPDATE insurance_fund SET balance = balance + ? WHERE id = 1").run(delta);
+  db.prepare("UPDATE insurance_fund SET balance = MAX(0, balance + ?) WHERE id = 1").run(delta);
 }
 
-// --- positions ---
 function getPosition(sub: string, marketId: number): Position | undefined {
   return db
     .prepare("SELECT * FROM positions WHERE user_sub = ? AND market_id = ?")
     .get(sub, marketId) as Position | undefined;
 }
+
 function writePosition(p: Position): void {
-  if (p.size === 0) {
+  if (p.size === 0 || p.equity <= 0) {
     db.prepare("DELETE FROM positions WHERE user_sub = ? AND market_id = ?").run(
       p.user_sub,
       p.market_id
@@ -69,12 +67,23 @@ function writePosition(p: Position): void {
      VALUES (@user_sub, @market_id, @size, @entry, @equity)
      ON CONFLICT(user_sub, market_id) DO UPDATE SET
        size = excluded.size, entry = excluded.entry, equity = excluded.equity`
-  ).run(p);
+  ).run({
+    ...p,
+    entry: Math.max(RULES.MIN_PRICE, Math.round(p.entry)),
+    equity: Math.round(p.equity),
+  });
 }
 
-// ---------------------------------------------------------------------------
-// Market creation
-// ---------------------------------------------------------------------------
+function openOrdersForPosition(userSub: string, marketId: number, side: Side): number {
+  const row = db
+    .prepare(
+      `SELECT COALESCE(SUM(quantity - filled), 0) AS qty
+       FROM orders
+       WHERE user_sub = ? AND market_id = ? AND side = ? AND role = 'CLOSE' AND status = 'OPEN'`
+    )
+    .get(userSub, marketId, side) as { qty: number };
+  return row.qty;
+}
 
 export interface CreateMarketInput {
   creatorSub: string;
@@ -89,7 +98,7 @@ export function createMarket(input: CreateMarketInput): Market {
   const name = input.name.trim();
   if (!/^[A-Z][A-Z0-9]{0,9}$/.test(ticker)) {
     throw new ExchangeError(
-      "Ticker must be 1–10 characters, start with a letter, and use only A–Z / 0–9."
+      "Ticker must be 1-10 characters, start with a letter, and use only A-Z / 0-9."
     );
   }
   if (name.length < 1 || name.length > 80) {
@@ -106,30 +115,31 @@ export function createMarket(input: CreateMarketInput): Market {
   }
 
   return db.transaction((): Market => {
+    ensureHouse();
     if (db.prepare("SELECT 1 FROM markets WHERE ticker = ?").get(ticker)) {
       throw new ExchangeError(`Ticker ${ticker} is already taken.`);
     }
     if (getCash(input.creatorSub) < RULES.LISTING_FEE) {
       throw new ExchangeError(`Creating a market costs ${RULES.LISTING_FEE} cr. Top up first.`);
     }
-    // The fee seeds the insurance fund (kept in-system, so the books stay balanced).
-    applyCashDelta(input.creatorSub, -RULES.LISTING_FEE, "LISTING_FEE", ticker, `Created market ${ticker}`);
+    applyCashDelta(
+      input.creatorSub,
+      -RULES.LISTING_FEE,
+      "LISTING_FEE",
+      ticker,
+      `Created market ${ticker}`
+    );
     addFund(RULES.LISTING_FEE);
     const info = db
       .prepare(
         `INSERT INTO markets (ticker, name, description, creator_sub, mark_price, created_at)
          VALUES (?, ?, ?, ?, ?, ?)`
       )
-      .run(ticker, name, input.description?.trim() || null, input.creatorSub, input.startPrice, Date.now());
+      .run(ticker, name, input.description?.trim() || null, input.creatorSub, input.startPrice, now());
     return db.prepare("SELECT * FROM markets WHERE id = ?").get(Number(info.lastInsertRowid)) as Market;
   })();
 }
 
-// ---------------------------------------------------------------------------
-// Mark-to-market + liquidation
-// ---------------------------------------------------------------------------
-
-/** Move every position's equity to reflect a price change. Sum of deltas is zero. */
 function markToMarket(marketId: number, prevMark: number, newMark: number): void {
   if (newMark === prevMark) return;
   db.prepare(
@@ -139,313 +149,419 @@ function markToMarket(marketId: number, prevMark: number, newMark: number): void
   ).run(newMark, prevMark, marketId);
 }
 
-/**
- * Liquidate every position whose equity has fallen to maintenance margin. Forfeited
- * equity funds the insurance fund; a gap (equity < 0) is covered by the fund and, if
- * that's exhausted, by a pro-rata haircut of the market's winners. Open interest is
- * kept balanced by auto-deleveraging an equal size of the opposite side at the mark.
- * Returns the number of positions liquidated.
- */
+function closePositionSlice(pos: Position, qty: number, price: number, reason: string): number {
+  const closeQ = Math.min(qty, Math.abs(pos.size));
+  if (closeQ <= 0) return 0;
+
+  const released = Math.max(0, Math.round((pos.equity * closeQ) / Math.abs(pos.size)));
+  const remainingSize = Math.abs(pos.size) - closeQ;
+  const newSize = remainingSize === 0 ? 0 : sign(pos.size) * remainingSize;
+  const newEquity = Math.max(0, pos.equity - released);
+
+  writePosition({
+    ...pos,
+    size: newSize,
+    entry: newSize === 0 ? 0 : pos.entry,
+    equity: newSize === 0 ? 0 : newEquity,
+  });
+
+  if (released > 0 && pos.user_sub !== HOUSE_SUB) {
+    applyCashDelta(pos.user_sub, released, reason, String(pos.market_id), `Closed ${closeQ} @ ${price}`);
+  }
+  return closeQ;
+}
+
+function addOpenPosition(
+  userSub: string,
+  marketId: number,
+  side: Side,
+  qty: number,
+  price: number,
+  margin: number
+): void {
+  const dir = sideDir(side);
+  const pos = getPosition(userSub, marketId);
+
+  if (!pos || pos.size === 0) {
+    writePosition({ user_sub: userSub, market_id: marketId, size: dir * qty, entry: price, equity: margin });
+    return;
+  }
+  if (sign(pos.size) !== dir) {
+    throw new ExchangeError("Close your existing position before opening the other way.");
+  }
+
+  const oldQty = Math.abs(pos.size);
+  const newQty = oldQty + qty;
+  writePosition({
+    ...pos,
+    size: pos.size + dir * qty,
+    entry: Math.round((oldQty * pos.entry + qty * price) / newQty),
+    equity: pos.equity + margin,
+  });
+}
+
+function applyOpenFill(userSub: string, marketId: number, side: Side, qty: number, price: number, leverage: number): void {
+  const margin = initialMargin(qty, price, leverage);
+
+  if (userSub !== HOUSE_SUB) {
+    if (getCash(userSub) < margin) {
+      throw new ExchangeError(`This fill needs ${margin} cr of margin but you only have ${getCash(userSub)}.`);
+    }
+    applyCashDelta(userSub, -margin, "ORDER_HOLD", null, `Margin for ${side} ${qty} @ ${price} (${leverage}x)`);
+  }
+
+  addOpenPosition(userSub, marketId, side, qty, price, margin);
+}
+
+function applyReservedOpenFill(order: Order, qty: number, price: number): number {
+  const remainingQty = order.quantity - order.filled;
+  if (remainingQty <= 0) return 0;
+  const needed = initialMargin(qty, price, order.leverage);
+  const reservedSlice =
+    qty >= remainingQty ? order.reserved : Math.round((order.reserved * qty) / remainingQty);
+  const margin = Math.min(order.reserved, Math.max(needed, reservedSlice));
+  if (margin <= 0) return 0;
+  order.reserved -= margin;
+  addOpenPosition(order.user_sub, order.market_id, order.side, qty, price, margin);
+  return qty;
+}
+
+function applyCloseFill(userSub: string, marketId: number, side: Side, qty: number, price: number): number {
+  const pos = getPosition(userSub, marketId);
+  const closeDir = sideDir(side);
+  if (!pos || pos.size === 0 || sign(pos.size) === closeDir) return 0;
+  return closePositionSlice(pos, qty, price, "CLOSE_PNL");
+}
+
+function applyHouseFill(marketId: number, side: Side, qty: number, price: number): void {
+  const dir = sideDir(side);
+  const pos = getPosition(HOUSE_SUB, marketId);
+
+  if (!pos || pos.size === 0) {
+    writePosition({
+      user_sub: HOUSE_SUB,
+      market_id: marketId,
+      size: dir * qty,
+      entry: price,
+      equity: initialMargin(qty, price, 1),
+    });
+    return;
+  }
+
+  if (sign(pos.size) !== dir) {
+    const closeQ = Math.min(qty, Math.abs(pos.size));
+    closePositionSlice(pos, closeQ, price, "HOUSE_CLOSE");
+    const left = qty - closeQ;
+    if (left > 0) applyHouseFill(marketId, side, left, price);
+    return;
+  }
+
+  const oldQty = Math.abs(pos.size);
+  const newQty = oldQty + qty;
+  writePosition({
+    ...pos,
+    size: pos.size + dir * qty,
+    entry: Math.round((oldQty * pos.entry + qty * price) / newQty),
+    equity: pos.equity + initialMargin(qty, price, 1),
+  });
+}
+
+function settleParticipant(order: Order, qty: number, price: number): number {
+  if (order.role === "OPEN") {
+    return order.reserved > 0
+      ? applyReservedOpenFill(order, qty, price)
+      : (applyOpenFill(order.user_sub, order.market_id, order.side, qty, price, order.leverage), qty);
+  }
+  return applyCloseFill(order.user_sub, order.market_id, order.side, qty, price);
+}
+
+function liquidatePosition(pos: Position, mark: number): void {
+  const qty = Math.abs(pos.size);
+  const equity = pos.equity;
+  writePosition({ ...pos, size: 0, entry: 0, equity: 0 });
+
+  if (pos.user_sub !== HOUSE_SUB) {
+    db.prepare(
+      `INSERT INTO ledger (user_sub, type, amount, balance_after, ref, note, created_at)
+       VALUES (?, 'LIQUIDATION', 0, ?, ?, ?, ?)`
+    ).run(pos.user_sub, getCash(pos.user_sub), String(pos.market_id), `Liquidated ${qty} @ mark ${mark}`, now());
+  }
+
+  if (equity > 0) addFund(equity);
+  if (pos.user_sub !== HOUSE_SUB) {
+    applyHouseFill(pos.market_id, pos.size > 0 ? "BUY" : "SELL", qty, mark);
+  }
+}
+
 function liquidationPass(marketId: number, mark: number): number {
   let count = 0;
-  // Re-query each loop: ADL/ haircut mutate other rows.
   for (;;) {
-    const rows = db
-      .prepare("SELECT * FROM positions WHERE market_id = ?")
-      .all(marketId) as Position[];
-    const victim = rows.find(
-      (p) => p.size !== 0 && p.equity <= maintenanceMargin(Math.abs(p.size), mark)
+    const victim = (db
+      .prepare(
+        `SELECT * FROM positions
+         WHERE market_id = ? AND size <> 0
+         ORDER BY CASE WHEN user_sub = ? THEN 1 ELSE 0 END, equity ASC`
+      )
+      .all(marketId, HOUSE_SUB) as Position[]).find(
+      (p) => p.equity <= maintenanceMargin(Math.abs(p.size), mark)
     );
-    if (!victim) break;
-    liquidate(victim, mark);
+    if (!victim) return count;
+    liquidatePosition(victim, mark);
     count++;
   }
-  return count;
 }
 
-function liquidate(pos: Position, mark: number): void {
-  const dir = sign(pos.size);
-  const qty = Math.abs(pos.size);
+function cleanInvalidCloseOrders(marketId: number): void {
+  const orders = db
+    .prepare("SELECT * FROM orders WHERE market_id = ? AND role = 'CLOSE' AND status = 'OPEN'")
+    .all(marketId) as Order[];
 
-  // Flatten the victim; user forfeits remaining equity (gets nothing back here —
-  // their margin was debited from cash when they opened).
-  writePosition({ ...pos, size: 0, entry: 0, equity: 0 });
-  db.prepare(
-    `INSERT INTO ledger (user_sub, type, amount, balance_after, ref, note, created_at)
-     VALUES (?, 'LIQUIDATION', 0, ?, ?, ?, ?)`
-  ).run(pos.user_sub, getCash(pos.user_sub), String(pos.market_id), `Liquidated ${qty} @ mark ${mark}`, Date.now());
-
-  if (pos.equity >= 0) {
-    addFund(pos.equity);
-  } else {
-    coverDeficit(pos.market_id, -pos.equity, pos.user_sub);
-  }
-
-  // Rebalance open interest: auto-deleverage the opposite side by `qty` at the mark.
-  adlOpposite(pos.market_id, (-dir) as Dir, qty, mark);
-}
-
-/** Cover a bad-debt gap: insurance fund first, then a pro-rata haircut of winners. */
-function coverDeficit(marketId: number, deficit: number, excludeSub: string): void {
-  const fromFund = Math.min(fundBalance(), deficit);
-  if (fromFund > 0) addFund(-fromFund);
-  let remaining = deficit - fromFund;
-  if (remaining <= 0) return;
-
-  const winners = (
-    db.prepare("SELECT * FROM positions WHERE market_id = ? AND equity > 0").all(marketId) as Position[]
-  ).filter((p) => p.user_sub !== excludeSub);
-  const total = winners.reduce((s, p) => s + p.equity, 0);
-  if (total <= 0) return; // nothing to haircut; fund simply runs flat
-  for (const w of winners) {
-    if (remaining <= 0) break;
-    const cut = Math.min(w.equity, Math.ceil((remaining * w.equity) / total));
-    writePosition({ ...w, equity: w.equity - cut });
-    remaining -= cut;
-  }
-}
-
-/** Close `qty` of the opposite side at `mark` (fair, no PnL discontinuity), returning equity as cash. */
-function adlOpposite(marketId: number, dir: Dir, qty: number, mark: number): void {
-  // dir is the side to deleverage (opposite of the liquidated position).
-  let remaining = qty;
-  const targets = (
-    db.prepare("SELECT * FROM positions WHERE market_id = ?").all(marketId) as Position[]
-  )
-    .filter((p) => sign(p.size) === dir && p.size !== 0)
-    .sort((a, b) => b.equity - a.equity); // most-collateralised first
-
-  for (const t of targets) {
-    if (remaining <= 0) break;
-    const closeQ = Math.min(remaining, Math.abs(t.size));
-    const ret = Math.round((t.equity * closeQ) / Math.abs(t.size));
-    // sign(t.size) === dir, so subtracting dir*closeQ shrinks the magnitude toward 0.
-    writePosition({ ...t, size: t.size - dir * closeQ, equity: t.equity - ret });
-    if (ret > 0) {
-      applyCashDelta(t.user_sub, ret, "ADL", String(marketId), `Auto-deleveraged ${closeQ} @ ${mark}`);
+  for (const order of orders) {
+    const pos = getPosition(order.user_sub, marketId);
+    const closeDir = sideDir(order.side);
+    if (!pos || pos.size === 0 || sign(pos.size) === closeDir) {
+      db.prepare("UPDATE orders SET status = 'CANCELLED' WHERE id = ?").run(order.id);
+      continue;
     }
-    remaining -= closeQ;
+    const remaining = order.quantity - order.filled;
+    if (remaining > Math.abs(pos.size)) {
+      db.prepare("UPDATE orders SET quantity = filled + ? WHERE id = ?").run(Math.abs(pos.size), order.id);
+    }
   }
 }
 
-// ---------------------------------------------------------------------------
-// Order placement + matching
-// ---------------------------------------------------------------------------
-
-function restingOpposite(marketId: number, incomingSide: "BUY" | "SELL"): Order[] {
-  if (incomingSide === "BUY") {
-    return db
-      .prepare(
-        `SELECT * FROM orders WHERE market_id = ? AND side = 'SELL' AND status = 'OPEN'
-         ORDER BY price ASC, id ASC`
-      )
-      .all(marketId) as Order[];
-  }
+function restingOpposite(marketId: number, incomingSide: Side): Order[] {
+  const side = opposite(incomingSide);
+  const order = incomingSide === "BUY" ? "price ASC, id ASC" : "price DESC, id ASC";
   return db
     .prepare(
-      `SELECT * FROM orders WHERE market_id = ? AND side = 'BUY' AND status = 'OPEN'
-       ORDER BY price DESC, id ASC`
+      `SELECT * FROM orders
+       WHERE market_id = ? AND side = ? AND status = 'OPEN'
+       ORDER BY ${order}`
     )
-    .all(marketId) as Order[];
+    .all(marketId, side) as Order[];
 }
 
-/** Apply one fill of `q` contracts at `price` to one order's owner position. */
-function settleFill(order: Order, q: number, price: number): void {
-  const dir: Dir = order.side === "BUY" ? 1 : -1;
-  const pos = getPosition(order.user_sub, order.market_id);
+function marketOrderPrice(mark: number, side: Side): number {
+  const band = bandRange(mark);
+  const move = Math.max(1, Math.round(mark * 0.01));
+  return side === "BUY" ? Math.min(band.hi, mark + move) : Math.max(band.lo, mark - move);
+}
 
-  if (order.role === "OPEN") {
-    // Consume a proportional slice of the reserved cash into position equity.
-    const remainingQty = order.quantity - order.filled;
-    const marginPart =
-      q >= remainingQty ? order.reserved : Math.round((order.reserved * q) / remainingQty);
-    order.reserved -= marginPart;
+function syntheticPrice(mark: number, side: Side, type: "LIMIT" | "MARKET", limit: number | null): number | null {
+  const target =
+    type === "MARKET"
+      ? marketOrderPrice(mark, side)
+      : limit != null && ((side === "BUY" && limit >= mark) || (side === "SELL" && limit <= mark))
+        ? mark
+        : null;
+  if (target == null) return null;
+  const { lo, hi } = bandRange(mark);
+  if (target < lo || target > hi) return null;
+  return target;
+}
 
-    if (!pos || pos.size === 0) {
-      writePosition({ user_sub: order.user_sub, market_id: order.market_id, size: dir * q, entry: price, equity: marginPart });
-    } else {
-      // Same-direction add (opposite is rejected at placement).
-      const newQty = Math.abs(pos.size) + q;
-      const newEntry = Math.round((Math.abs(pos.size) * pos.entry + q * price) / newQty);
-      writePosition({ ...pos, size: pos.size + dir * q, entry: newEntry, equity: pos.equity + marginPart });
-    }
-  } else {
-    // CLOSE / reduce-only: release a proportional share of equity (already MTM'd to `price`).
-    if (!pos || pos.size === 0) return;
-    const mag = Math.abs(pos.size);
-    const closeQ = Math.min(q, mag);
-    const ret = Math.round((pos.equity * closeQ) / mag);
-    writePosition({ ...pos, size: pos.size + dir * closeQ, equity: pos.equity - ret });
-    if (ret > 0) {
-      applyCashDelta(order.user_sub, ret, "CLOSE_PNL", String(order.market_id), `Closed ${closeQ} @ ${price}`);
-    }
+function reserveLimitMargin(userSub: string, market: Market, side: Side, qty: number, price: number, leverage: number): number {
+  const reserved = initialMargin(qty, price, leverage);
+  if (getCash(userSub) < reserved) {
+    throw new ExchangeError(`This order needs ${reserved} cr of margin but you only have ${getCash(userSub)}.`);
   }
+  applyCashDelta(userSub, -reserved, "ORDER_HOLD", null, `Reserved margin for ${side} ${qty} ${market.ticker} @ ${leverage}x`);
+  return reserved;
 }
 
 export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderResult {
   const { marketId, side, role, type } = input;
   const quantity = input.quantity;
+
+  if (side !== "BUY" && side !== "SELL") throw new ExchangeError("Choose buy/long or sell/short.");
+  if (role !== "OPEN" && role !== "CLOSE") throw new ExchangeError("Choose open or close.");
+  if (type !== "LIMIT" && type !== "MARKET") throw new ExchangeError("Choose market or limit.");
   if (!Number.isInteger(quantity) || quantity < 1) {
-    throw new ExchangeError("Quantity must be a whole number ≥ 1.");
+    throw new ExchangeError("Quantity must be a whole number >= 1.");
   }
+
   let price: number | null = null;
   if (type === "LIMIT") {
     if (input.price === undefined || !Number.isInteger(input.price) || input.price < RULES.MIN_PRICE) {
-      throw new ExchangeError("Limit orders need a whole-number price ≥ 1 credit.");
+      throw new ExchangeError("Limit orders need a whole-number price >= 1 credit.");
     }
     price = input.price;
   }
-  let leverage = 1;
-  if (role === "OPEN") {
-    leverage = input.leverage ?? 1;
-    if (!Number.isInteger(leverage) || leverage < 1 || leverage > RULES.MAX_LEVERAGE) {
-      throw new ExchangeError(`Leverage must be a whole number between 1 and ${RULES.MAX_LEVERAGE}.`);
-    }
+
+  const leverage = role === "OPEN" ? input.leverage ?? 1 : 1;
+  if (role === "OPEN" && (!Number.isInteger(leverage) || leverage < 1 || leverage > RULES.MAX_LEVERAGE)) {
+    throw new ExchangeError(`Leverage must be a whole number between 1 and ${RULES.MAX_LEVERAGE}.`);
   }
 
   return db.transaction((): PlaceOrderResult => {
+    ensureHouse();
     const market = db.prepare("SELECT * FROM markets WHERE id = ?").get(marketId) as Market | undefined;
     if (!market) throw new ExchangeError("That market does not exist.");
 
     const pos = getPosition(userSub, marketId);
     const posDir = pos && pos.size !== 0 ? sign(pos.size) : 0;
-    const orderDir: Dir = side === "BUY" ? 1 : -1;
+    const orderDir = sideDir(side);
 
-    let reserved = 0;
-    if (role === "OPEN") {
-      if (posDir !== 0 && posDir !== orderDir) {
-        throw new ExchangeError("You hold an opposite position here — close it before opening the other way.");
-      }
-      // Reserve margin at the order's price (LIMIT) or current mark (MARKET).
-      const basis = type === "LIMIT" ? price! : market.mark_price;
-      reserved = initialMargin(quantity, basis, leverage);
-      if (getCash(userSub) < reserved) {
-        throw new ExchangeError(`This needs ${reserved} cr of margin but you only have ${getCash(userSub)}.`);
-      }
-      applyCashDelta(userSub, -reserved, "ORDER_HOLD", null, `Margin for ${side} ${quantity} ${market.ticker} @${leverage}x`);
-    } else {
-      // CLOSE: must hold an opposite-direction position to reduce.
+    if (role === "OPEN" && posDir !== 0 && posDir !== orderDir) {
+      throw new ExchangeError("You hold an opposite position here. Close it before opening the other way.");
+    }
+
+    if (role === "CLOSE") {
       if (posDir === 0 || posDir === orderDir) {
         throw new ExchangeError("Nothing to close in that direction.");
       }
-      if (quantity > Math.abs(pos!.size)) {
-        throw new ExchangeError(`You can close at most ${Math.abs(pos!.size)} contracts.`);
+      const alreadyClosing = openOrdersForPosition(userSub, marketId, side);
+      const available = Math.abs(pos!.size) - alreadyClosing;
+      if (quantity > available) {
+        throw new ExchangeError(`You can close at most ${Math.max(0, available)} contracts.`);
       }
     }
 
-    const info = db
+    const orderInfo = db
       .prepare(
         `INSERT INTO orders (market_id, user_sub, side, role, type, price, leverage, quantity, filled, status, reserved, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'OPEN', ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'OPEN', 0, ?)`
       )
-      .run(marketId, userSub, side, role, type, price, leverage, quantity, reserved, Date.now());
-    const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(Number(info.lastInsertRowid)) as Order;
+      .run(marketId, userSub, side, role, type, price, leverage, quantity, now());
+    const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(Number(orderInfo.lastInsertRowid)) as Order;
 
-    const fills: { price: number; quantity: number }[] = [];
-    let liquidations = 0;
     let mark = market.mark_price;
-    const book = restingOpposite(marketId, side);
+    let liquidations = 0;
+    const fills: { price: number; quantity: number }[] = [];
 
-    for (const maker of book) {
+    for (const maker of restingOpposite(marketId, side)) {
       const remaining = order.quantity - order.filled;
       if (remaining <= 0) break;
-      if (maker.user_sub === userSub) continue; // no self-trade
+      if (maker.id === order.id || maker.user_sub === userSub) continue;
 
-      const execPrice = maker.price!;
-      // Price band: never trade beyond ±PRICE_BAND of the current mark.
+      const execPrice = maker.price;
+      if (execPrice == null) continue;
       const { lo, hi } = bandRange(mark);
       if (execPrice < lo || execPrice > hi) break;
-      // Limit taker price check.
-      if (type === "LIMIT") {
-        if (side === "BUY" && execPrice > price!) break;
-        if (side === "SELL" && execPrice < price!) break;
+      if (type === "LIMIT" && price != null) {
+        if (side === "BUY" && execPrice > price) break;
+        if (side === "SELL" && execPrice < price) break;
       }
 
-      let qty = Math.min(remaining, maker.quantity - maker.filled);
-
-      // Re-validate a CLOSE maker whose position may have been flattened by a prior
-      // liquidation in this sweep.
+      const makerRemaining = maker.quantity - maker.filled;
+      let qty = Math.min(remaining, makerRemaining);
       if (maker.role === "CLOSE") {
-        const mp = getPosition(maker.user_sub, marketId);
-        const makerDir: Dir = maker.side === "BUY" ? 1 : -1;
-        if (!mp || mp.size === 0 || sign(mp.size) === makerDir) {
+        const makerPos = getPosition(maker.user_sub, marketId);
+        if (!makerPos || makerPos.size === 0 || sign(makerPos.size) === sideDir(maker.side)) {
           db.prepare("UPDATE orders SET status = 'CANCELLED' WHERE id = ?").run(maker.id);
           continue;
         }
-        qty = Math.min(qty, Math.abs(mp.size));
+        qty = Math.min(qty, Math.abs(makerPos.size));
       }
       if (qty <= 0) continue;
 
-      // 1) move the mark to the execution price and mark every position to it
       markToMarket(marketId, mark, execPrice);
       mark = execPrice;
-      // 2) liquidate anyone underwater at the new mark
       liquidations += liquidationPass(marketId, mark);
 
-      // 3) re-validate our own CLOSE order if we just got liquidated
       if (order.role === "CLOSE") {
-        const op = getPosition(userSub, marketId);
-        if (!op || op.size === 0 || sign(op.size) === orderDir) break;
-        qty = Math.min(qty, Math.abs(op.size));
-        if (qty <= 0) break;
+        const orderPos = getPosition(userSub, marketId);
+        if (!orderPos || orderPos.size === 0 || sign(orderPos.size) === orderDir) break;
+        qty = Math.min(qty, Math.abs(orderPos.size));
       }
+      if (qty <= 0) break;
 
-      // 4) settle the fill for both sides
-      settleFill(maker, qty, execPrice);
-      settleFill(order, qty, execPrice);
+      const makerFilled = settleParticipant(maker, qty, execPrice);
+      const takerFilled = settleParticipant(order, makerFilled, execPrice);
+      const fillQty = Math.min(makerFilled, takerFilled);
+      if (fillQty <= 0) continue;
 
-      order.filled += qty;
-      maker.filled += qty;
+      maker.filled += fillQty;
+      order.filled += fillQty;
       const makerStatus = maker.filled >= maker.quantity ? "FILLED" : "OPEN";
-      db.prepare("UPDATE orders SET filled = ?, status = ?, reserved = ? WHERE id = ?").run(
+      if (makerStatus === "FILLED" && maker.reserved > 0) {
+        applyCashDelta(maker.user_sub, maker.reserved, "ORDER_REFUND", null, `Unused margin for order #${maker.id}`);
+        maker.reserved = 0;
+      }
+      db.prepare("UPDATE orders SET filled = ?, status = ? WHERE id = ?").run(
         maker.filled,
         makerStatus,
-        maker.reserved,
         maker.id
       );
+      db.prepare("UPDATE orders SET reserved = ? WHERE id = ?").run(maker.reserved, maker.id);
       db.prepare(
         `INSERT INTO trades (market_id, price, quantity, buyer_sub, seller_sub, buy_order_id, sell_order_id, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         marketId,
         execPrice,
-        qty,
+        fillQty,
         side === "BUY" ? userSub : maker.user_sub,
         side === "BUY" ? maker.user_sub : userSub,
         side === "BUY" ? order.id : maker.id,
         side === "BUY" ? maker.id : order.id,
-        Date.now()
+        now()
       );
-      fills.push({ price: execPrice, quantity: qty });
+      fills.push({ price: execPrice, quantity: fillQty });
     }
 
-    db.prepare("UPDATE markets SET mark_price = ? WHERE id = ?").run(mark, marketId);
+    const remainingAfterBook = order.quantity - order.filled;
+    const synthPrice = syntheticPrice(mark, side, type, price);
+    if (remainingAfterBook > 0 && synthPrice != null) {
+      markToMarket(marketId, mark, synthPrice);
+      mark = synthPrice;
+      liquidations += liquidationPass(marketId, mark);
 
-    // Finalise the incoming order.
-    const remaining = order.quantity - order.filled;
+      let fillQty = remainingAfterBook;
+      if (role === "CLOSE") {
+        fillQty = applyCloseFill(userSub, marketId, side, fillQty, synthPrice);
+        applyHouseFill(marketId, opposite(side), fillQty, synthPrice);
+      } else {
+        applyOpenFill(userSub, marketId, side, fillQty, synthPrice, leverage);
+        applyHouseFill(marketId, opposite(side), fillQty, synthPrice);
+      }
+
+      if (fillQty > 0) {
+        order.filled += fillQty;
+        db.prepare(
+          `INSERT INTO trades (market_id, price, quantity, buyer_sub, seller_sub, buy_order_id, sell_order_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          marketId,
+          synthPrice,
+          fillQty,
+          side === "BUY" ? userSub : HOUSE_SUB,
+          side === "BUY" ? HOUSE_SUB : userSub,
+          side === "BUY" ? order.id : 0,
+          side === "BUY" ? 0 : order.id,
+          now()
+        );
+        fills.push({ price: synthPrice, quantity: fillQty });
+      }
+    }
+
+    let reserved = 0;
     let status: Order["status"];
+    const remaining = order.quantity - order.filled;
     if (remaining <= 0) {
       status = "FILLED";
     } else if (type === "MARKET") {
-      status = "CANCELLED"; // market remainder doesn't rest
+      status = "CANCELLED";
     } else {
-      status = "OPEN"; // limit remainder rests on the book
+      status = "OPEN";
+      if (role === "OPEN" && price != null) {
+        reserved = reserveLimitMargin(userSub, market, side, remaining, price, leverage);
+      }
     }
-    // Refund any unused OPEN reservation (market remainder, or rounding dust on full fill).
-    if (status !== "OPEN" && order.reserved > 0) {
-      applyCashDelta(userSub, order.reserved, "ORDER_REFUND", null, `Unused margin for order #${order.id}`);
-      order.reserved = 0;
-    }
+
     db.prepare("UPDATE orders SET filled = ?, status = ?, reserved = ? WHERE id = ?").run(
       order.filled,
       status,
-      order.reserved,
+      reserved,
       order.id
     );
+    db.prepare("UPDATE markets SET mark_price = ? WHERE id = ?").run(mark, marketId);
+    cleanInvalidCloseOrders(marketId);
 
     const filledQty = order.filled;
     const avgPrice =
-      filledQty > 0 ? Math.round(fills.reduce((s, f) => s + f.price * f.quantity, 0) / filledQty) : null;
+      filledQty > 0 ? Math.round(fills.reduce((sum, fill) => sum + fill.price * fill.quantity, 0) / filledQty) : null;
 
     return {
       orderId: order.id,
@@ -463,7 +579,7 @@ export function cancelOrder(userSub: string, orderId: number): void {
   db.transaction(() => {
     const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId) as Order | undefined;
     if (!order) throw new ExchangeError("Order not found.");
-    if (order.user_sub !== userSub) throw new ExchangeError("That isn't your order.");
+    if (order.user_sub !== userSub) throw new ExchangeError("That is not your order.");
     if (order.status !== "OPEN") throw new ExchangeError("Order is no longer open.");
     if (order.reserved > 0) {
       applyCashDelta(userSub, order.reserved, "ORDER_REFUND", null, `Cancelled order #${order.id}`);
@@ -472,13 +588,12 @@ export function cancelOrder(userSub: string, orderId: number): void {
   })();
 }
 
-/** Convenience for the "Close" button: a reduce-only MARKET order for the whole position. */
 export function closePositionMarket(userSub: string, marketId: number): PlaceOrderResult {
   const pos = getPosition(userSub, marketId);
   if (!pos || pos.size === 0) throw new ExchangeError("You have no position to close.");
   return placeOrder(userSub, {
     marketId,
-    side: pos.size > 0 ? "SELL" : "BUY", // opposite direction reduces
+    side: pos.size > 0 ? "SELL" : "BUY",
     role: "CLOSE",
     type: "MARKET",
     quantity: Math.abs(pos.size),

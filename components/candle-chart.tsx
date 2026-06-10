@@ -26,6 +26,9 @@ const INTERVALS = [
 ] as const;
 
 function bucketize(trades: TradePoint[], bucketMs: number): Candle[] {
+  if (trades.length === 0) return [];
+
+  // Aggregate trades into the buckets that actually have volume.
   const map = new Map<number, Candle>();
   for (const tr of trades) {
     const time = Math.floor(tr.t / bucketMs) * bucketMs;
@@ -39,7 +42,30 @@ function bucketize(trades: TradePoint[], bucketMs: number): Candle[] {
       c.volume += tr.q;
     }
   }
-  return [...map.values()].sort((a, b) => a.time - b.time);
+
+  const start = Math.floor(trades[0].t / bucketMs) * bucketMs;
+  const end = Math.floor(trades[trades.length - 1].t / bucketMs) * bucketMs;
+
+  // Guard against runaway fills (e.g. a 1m interval over a huge gap): fall back
+  // to the sparse series rather than generating hundreds of thousands of candles.
+  if ((end - start) / bucketMs > 2000) {
+    return [...map.values()].sort((a, b) => a.time - b.time);
+  }
+
+  // Emit a continuous series: empty intervals become flat candles that carry the
+  // previous close forward, so the time axis has no gaps.
+  const out: Candle[] = [];
+  let prevClose = trades[0].p;
+  for (let t = start; t <= end; t += bucketMs) {
+    const c = map.get(t);
+    if (c) {
+      out.push(c);
+      prevClose = c.close;
+    } else {
+      out.push({ time: t, open: prevClose, high: prevClose, low: prevClose, close: prevClose, volume: 0 });
+    }
+  }
+  return out;
 }
 
 // Default interval: aim for a readable number of candles given the data's span.
@@ -73,8 +99,8 @@ function fmtFull(ms: number): string {
   return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-const UP = "#10b981";
-const DOWN = "#f43f5e";
+const UP = "#2ebd85";
+const DOWN = "#f6465d";
 
 export function CandleChart({ trades }: { trades: TradePoint[] }) {
   const [ivIndex, setIvIndex] = useState(() => defaultIntervalIndex(trades));
@@ -85,7 +111,7 @@ export function CandleChart({ trades }: { trades: TradePoint[] }) {
 
   if (trades.length === 0) {
     return (
-      <div className="flex h-48 items-center justify-center rounded-lg border border-dashed border-white/10 text-sm text-zinc-500">
+      <div className="flex h-48 items-center justify-center rounded-xl border border-dashed border-line text-sm text-muted">
         No trades yet — the chart appears once trading starts.
       </div>
     );
@@ -139,10 +165,10 @@ export function CandleChart({ trades }: { trades: TradePoint[] }) {
   const active = hover !== null ? shown[hover] : shown[n - 1];
 
   return (
-    <div className="rounded-lg border border-white/10 bg-[#0d1117] p-4">
+    <div className="card p-4">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-3 text-xs">
-          <span className="text-zinc-500">{interval.label}</span>
+          <span className="text-faint">{interval.label}</span>
           {active && (
             <span className="tnum flex gap-3">
               <Readout label="O" value={active.open} prevClose={active.open} />
@@ -162,9 +188,8 @@ export function CandleChart({ trades }: { trades: TradePoint[] }) {
                 setIvIndex(i);
                 setHover(null);
               }}
-              className={`rounded px-2 py-0.5 text-xs ${
-                i === ivIndex ? "bg-indigo-600 text-white" : "bg-white/5 text-zinc-400 hover:text-white"
-              }`}
+              data-active={i === ivIndex}
+              className="seg-item text-xs"
             >
               {iv.label}
             </button>
@@ -270,8 +295,8 @@ function Readout({
   prevClose: number;
 }) {
   return (
-    <span className={value >= prevClose ? "text-emerald-400" : "text-rose-400"}>
-      <span className="text-zinc-500">{label}</span> {value.toLocaleString()}
+    <span className={value >= prevClose ? "text-up" : "text-down"}>
+      <span className="text-faint">{label}</span> {value.toLocaleString()}
     </span>
   );
 }

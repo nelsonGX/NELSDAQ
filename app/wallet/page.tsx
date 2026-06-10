@@ -4,11 +4,14 @@ import { getCashBalance, getLedger } from "@/lib/exchange/queries";
 import { credits } from "@/lib/format";
 import { CashoutForm, TopupForm } from "@/components/wallet-forms";
 
-const TOPUP_BANNER: Record<string, { text: string; tone: string }> = {
-  success: { text: "Top-up complete — your cash balance has been updated.", tone: "emerald" },
-  cancelled: { text: "Top-up cancelled. No credits were charged.", tone: "zinc" },
-  failed: { text: "Top-up didn't go through. No credits were charged.", tone: "rose" },
-  error: { text: "We couldn't confirm that payment. If you were charged, it will reconcile shortly.", tone: "rose" },
+const TOPUP_BANNER: Record<string, { text: string; tone: "up" | "down" | "neutral" }> = {
+  success: { text: "Top-up complete — your cash balance has been updated.", tone: "up" },
+  cancelled: { text: "Top-up cancelled. No credits were charged.", tone: "neutral" },
+  failed: { text: "Top-up didn't go through. No credits were charged.", tone: "down" },
+  error: {
+    text: "We couldn't confirm that payment. If you were charged, it will reconcile shortly.",
+    tone: "down",
+  },
 };
 
 const LABELS: Record<string, string> = {
@@ -38,16 +41,19 @@ export default async function WalletPage(props: {
 
   return (
     <div className="space-y-8">
-      <h1 className="text-2xl font-bold">Wallet</h1>
+      <header>
+        <p className="eyebrow">Balances</p>
+        <h1 className="mt-1 text-2xl font-bold tracking-tight">Wallet</h1>
+      </header>
 
       {banner && (
         <p
-          className={`rounded border px-4 py-3 text-sm ${
-            banner.tone === "emerald"
-              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-              : banner.tone === "rose"
-                ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
-                : "border-white/15 bg-white/5 text-zinc-300"
+          className={`rounded-xl border px-4 py-3 text-sm ${
+            banner.tone === "up"
+              ? "border-up/40 bg-up/10 text-up"
+              : banner.tone === "down"
+                ? "border-down/40 bg-down/10 text-down"
+                : "border-line-strong bg-white/5 text-muted"
           }`}
         >
           {banner.text}
@@ -55,66 +61,75 @@ export default async function WalletPage(props: {
       )}
 
       <section className="grid gap-4 sm:grid-cols-2">
-        <div className="rounded-lg border border-white/10 bg-[#0d1117] p-4">
-          <p className="text-xs uppercase tracking-wide text-zinc-500">NELSDAQ cash</p>
-          <p className="tnum mt-1 text-2xl font-semibold text-emerald-400">{credits(cash)}</p>
+        <div className="card p-5">
+          <p className="eyebrow">NELSDAQ cash</p>
+          <p className="tnum mt-2 text-3xl font-semibold text-brand">{credits(cash)}</p>
+          <p className="mt-1 text-xs text-faint">Available to trade with</p>
         </div>
-        <div className="rounded-lg border border-white/10 bg-[#0d1117] p-4">
-          <p className="text-xs uppercase tracking-wide text-zinc-500">Group credits</p>
-          <p className="tnum mt-1 text-2xl font-semibold">
+        <div className="card p-5">
+          <p className="eyebrow">Group credits</p>
+          <p className="tnum mt-2 text-3xl font-semibold">
             {info ? credits(info.credits) : "—"}
           </p>
+          <p className="mt-1 text-xs text-faint">Your balance outside NELSDAQ</p>
         </div>
       </section>
 
-      <section className="grid gap-6 sm:grid-cols-2">
-        <div className="rounded-lg border border-white/10 bg-[#0d1117] p-6">
-          <h2 className="mb-4 font-semibold text-emerald-300">Top up</h2>
+      <section className="grid gap-5 sm:grid-cols-2">
+        <div className="card p-6">
+          <h2 className="mb-1 font-semibold text-brand">Top up</h2>
+          <p className="mb-4 text-xs text-faint">Move group credits into NELSDAQ.</p>
           <TopupForm />
         </div>
-        <div className="rounded-lg border border-white/10 bg-[#0d1117] p-6">
-          <h2 className="mb-4 font-semibold">Cash out</h2>
+        <div className="card p-6">
+          <h2 className="mb-1 font-semibold">Cash out</h2>
+          <p className="mb-4 text-xs text-faint">Send NELSDAQ cash back to credits.</p>
           <CashoutForm />
         </div>
       </section>
 
       <section>
-        <h2 className="mb-3 text-lg font-semibold">History</h2>
+        <h2 className="mb-3 text-lg font-semibold tracking-tight">History</h2>
         {ledger.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-white/10 px-4 py-8 text-center text-sm text-zinc-500">
+          <div className="rounded-xl border border-dashed border-line px-4 py-10 text-center text-sm text-muted">
             No transactions yet.
           </div>
         ) : (
-          <div className="overflow-hidden rounded-lg border border-white/10">
-            <table className="w-full text-sm">
-              <thead className="bg-white/5 text-left text-zinc-400">
-                <tr>
-                  <th className="px-4 py-2">Type</th>
-                  <th className="px-4 py-2">Note</th>
-                  <th className="px-4 py-2 text-right">Amount</th>
-                  <th className="px-4 py-2 text-right">Balance</th>
-                </tr>
-              </thead>
-              <tbody>
-                {ledger.map((e) => (
-                  <tr key={e.id} className="border-t border-white/5">
-                    <td className="px-4 py-2 text-zinc-300">{LABELS[e.type] ?? e.type}</td>
-                    <td className="px-4 py-2 text-zinc-500">{e.note}</td>
-                    <td
-                      className={`tnum px-4 py-2 text-right ${
-                        e.amount >= 0 ? "text-emerald-400" : "text-rose-400"
-                      }`}
-                    >
-                      {e.amount >= 0 ? "+" : ""}
-                      {e.amount.toLocaleString()}
-                    </td>
-                    <td className="tnum px-4 py-2 text-right text-zinc-300">
-                      {e.balance_after.toLocaleString()}
-                    </td>
+          <div className="card overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-line text-left text-xs uppercase tracking-wide text-faint">
+                    <th className="px-4 py-2.5 font-medium">Type</th>
+                    <th className="px-4 py-2.5 font-medium">Note</th>
+                    <th className="px-4 py-2.5 text-right font-medium">Amount</th>
+                    <th className="px-4 py-2.5 text-right font-medium">Balance</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {ledger.map((e) => (
+                    <tr
+                      key={e.id}
+                      className="border-b border-line/60 last:border-0 hover:bg-white/[0.02]"
+                    >
+                      <td className="px-4 py-3 font-medium">{LABELS[e.type] ?? e.type}</td>
+                      <td className="px-4 py-3 text-muted">{e.note}</td>
+                      <td
+                        className={`tnum px-4 py-3 text-right font-medium ${
+                          e.amount >= 0 ? "text-up" : "text-down"
+                        }`}
+                      >
+                        {e.amount >= 0 ? "+" : ""}
+                        {e.amount.toLocaleString()}
+                      </td>
+                      <td className="tnum px-4 py-3 text-right text-muted">
+                        {e.balance_after.toLocaleString()}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </section>

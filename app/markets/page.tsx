@@ -2,7 +2,9 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { getCurrentUser } from "@/lib/auth/session";
 import { getInsuranceFund, listMarkets } from "@/lib/exchange/queries";
-import { credits, fmt } from "@/lib/format";
+import { credits } from "@/lib/format";
+import { MarketsTable } from "@/components/markets-table";
+import { LiveRefresh } from "@/components/live-refresh";
 
 export default async function MarketsPage() {
   const user = await getCurrentUser();
@@ -13,63 +15,52 @@ export default async function MarketsPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold">Markets</h1>
-        <Link
-          href="/markets/new"
-          className="rounded bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-500"
-        >
-          + New market
-        </Link>
+      <LiveRefresh intervalMs={6000} />
+
+      <header className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <p className="eyebrow">Trade</p>
+          <h1 className="mt-1 text-2xl font-bold tracking-tight">Markets</h1>
+        </div>
+        <div className="flex items-center gap-4">
+          <div className="hidden text-right sm:block">
+            <p className="eyebrow">Insurance fund</p>
+            <p className="tnum text-sm font-semibold text-brand">{credits(fund)}</p>
+          </div>
+          <Link href="/markets/new" className="btn btn-primary">
+            <span aria-hidden>+</span> New market
+          </Link>
+        </div>
+      </header>
+
+      <div className="flex items-start gap-3 rounded-xl border border-warn/25 bg-warn/[0.07] px-4 py-3 text-xs text-warn/90">
+        <span aria-hidden className="mt-0.5 text-sm">⚠</span>
+        <p>
+          Leveraged perps on member-invented tickers. There&apos;s no underlying —
+          price is whatever traders push it to, PnL is zero-sum between longs and
+          shorts, and at up to 25× a small move can liquidate you. Trade for fun,
+          with credits you&apos;re fine losing.
+        </p>
       </div>
 
-      <p className="rounded border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200/90">
-        ⚠ Leveraged perps on member-invented tickers. There&apos;s no underlying — price
-        is whatever traders push it to, PnL is zero-sum between longs and shorts, and at
-        up to 25× a small move can liquidate you. You can lose your whole margin. Trade
-        for fun, with credits you&apos;re fine losing. Insurance fund: {credits(fund)}.
-      </p>
-
       {markets.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-white/10 px-4 py-12 text-center text-zinc-500">
-          No markets yet.{" "}
-          <Link href="/markets/new" className="text-indigo-400">Create the first one.</Link>
+        <div className="rounded-xl border border-dashed border-line px-4 py-16 text-center text-muted">
+          <p>No markets yet.</p>
+          <Link href="/markets/new" className="mt-3 inline-block text-brand hover:underline">
+            Create the first one →
+          </Link>
         </div>
       ) : (
-        <div className="overflow-hidden rounded-lg border border-white/10">
-          <table className="w-full text-sm">
-            <thead className="bg-white/5 text-left text-zinc-400">
-              <tr>
-                <th className="px-4 py-2.5">Ticker</th>
-                <th className="px-4 py-2.5">Name</th>
-                <th className="px-4 py-2.5 text-right">Mark</th>
-                <th className="px-4 py-2.5 text-right">24h</th>
-                <th className="px-4 py-2.5 text-right">Open interest</th>
-              </tr>
-            </thead>
-            <tbody>
-              {markets.map((m) => (
-                <tr key={m.id} className="border-t border-white/5 hover:bg-white/5">
-                  <td className="px-4 py-2.5">
-                    <Link href={`/markets/${m.ticker}`} className="font-semibold text-emerald-300">
-                      {m.ticker}
-                    </Link>
-                  </td>
-                  <td className="px-4 py-2.5 text-zinc-300">{m.name}</td>
-                  <td className="tnum px-4 py-2.5 text-right">{fmt(m.mark_price)}</td>
-                  <td
-                    className={`tnum px-4 py-2.5 text-right ${
-                      m.change_24h == null ? "text-zinc-500" : m.change_24h >= 0 ? "text-emerald-400" : "text-rose-400"
-                    }`}
-                  >
-                    {m.change_24h == null ? "—" : `${m.change_24h >= 0 ? "+" : ""}${fmt(m.change_24h)}`}
-                  </td>
-                  <td className="tnum px-4 py-2.5 text-right text-zinc-400">{fmt(m.open_interest)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <MarketsTable
+          markets={markets.map((m) => ({
+            id: m.id,
+            ticker: m.ticker,
+            name: m.name,
+            mark_price: m.mark_price,
+            change_24h: m.change_24h,
+            open_interest: m.open_interest,
+          }))}
+        />
       )}
     </div>
   );

@@ -20,23 +20,29 @@ export default async function LoginPage(props: {
   const message = error ? MESSAGES[error] ?? "Login failed. Please try again." : null;
 
   return (
-    <div className="mx-auto max-w-md py-16 text-center">
-      <h1 className="text-3xl font-bold text-emerald-400">NELSDAQ</h1>
-      <p className="mt-3 text-zinc-400">
-        The group&apos;s private stock exchange. Log in with Discord to start trading.
+    <div className="mx-auto flex max-w-md flex-col items-center py-20 text-center">
+      <span className="grid h-12 w-12 place-items-center rounded-xl bg-brand text-xl font-black text-[var(--brand-ink)]">
+        N
+      </span>
+      <h1 className="mt-5 text-2xl font-bold tracking-tight">Welcome to NELSDAQ</h1>
+      <p className="mt-2 text-muted">
+        The group&apos;s private leveraged-perps exchange. Log in with Discord to
+        start trading.
       </p>
+
       {message && (
-        <p className="mt-6 rounded border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-300">
+        <p className="mt-6 w-full rounded-xl border border-down/40 bg-down/10 px-4 py-3 text-sm text-down">
           {message}
         </p>
       )}
+
       <Link
         href="/api/auth/login"
-        className="mt-8 inline-block rounded bg-indigo-600 px-6 py-3 font-semibold text-white hover:bg-indigo-500"
+        className="btn btn-primary mt-8 w-full px-6 py-3 text-base"
       >
         Log in with Discord
       </Link>
-      <p className="mt-4 text-xs text-zinc-600">Only group members are allowed in.</p>
+      <p className="mt-4 text-xs text-faint">Only group members are allowed in.</p>
     </div>
   );
 }

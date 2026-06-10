@@ -20,7 +20,7 @@ export function ClosePositionButton({
       <button
         disabled={pending}
         title={state.error ?? undefined}
-        className="rounded border border-white/15 px-2 py-0.5 text-xs text-zinc-300 hover:bg-white/5 disabled:opacity-50"
+        className="btn btn-ghost px-2.5 py-1 text-xs"
       >
         {pending ? "…" : "Close"}
       </button>
