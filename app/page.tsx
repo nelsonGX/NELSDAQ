@@ -1,65 +1,183 @@
-import Image from "next/image";
+import Link from "next/link";
+import { getCurrentUser } from "@/lib/auth/session";
+import {
+  getCashBalance,
+  getUserOpenOrders,
+  getUserPositions,
+} from "@/lib/exchange/queries";
+import { credits, fmt } from "@/lib/format";
+import { CancelOrderButton } from "@/components/cancel-order-button";
+import { ClosePositionButton } from "@/components/close-position-button";
 
-export default function Home() {
+export default async function Home() {
+  const user = await getCurrentUser();
+
+  if (!user) {
+    return (
+      <div className="mx-auto max-w-2xl py-16 text-center">
+        <h1 className="text-4xl font-bold tracking-tight">
+          Welcome to <span className="text-emerald-400">NELSDAQ</span>
+        </h1>
+        <p className="mt-4 text-lg text-zinc-400">
+          Go long or short with leverage on member-created perp markets. Top up with
+          group credits and trade against your friends.
+        </p>
+        <Link
+          href="/api/auth/login"
+          className="mt-8 inline-block rounded bg-indigo-600 px-6 py-3 font-semibold text-white hover:bg-indigo-500"
+        >
+          Log in with Discord
+        </Link>
+      </div>
+    );
+  }
+
+  const cash = getCashBalance(user.sub);
+  const positions = getUserPositions(user.sub);
+  const openOrders = getUserOpenOrders(user.sub);
+  const positionEquity = positions.reduce((s, p) => s + p.equity, 0);
+  const openUpnl = positions.reduce((s, p) => s + p.upnl, 0);
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the page.tsx file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
+    <div className="space-y-8">
+      <section className="grid gap-4 sm:grid-cols-3">
+        <Card label="Cash" value={credits(cash)} accent="emerald" />
+        <Card label="Position equity" value={credits(positionEquity)} />
+        <Card label="Net worth" value={credits(cash + positionEquity)} />
+      </section>
+
+      <section>
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-lg font-semibold">
+            Open positions{" "}
+            {positions.length > 0 && (
+              <span className={`tnum text-sm ${openUpnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                ({openUpnl >= 0 ? "+" : ""}
+                {fmt(openUpnl)} cr uPnL)
+              </span>
+            )}
+          </h2>
+          <Link href="/markets" className="text-sm text-indigo-400 hover:text-indigo-300">
+            Browse markets →
+          </Link>
         </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={16}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
-      </main>
+        {positions.length === 0 ? (
+          <Empty>
+            No open positions.{" "}
+            <Link href="/markets" className="text-indigo-400">Open one</Link>.
+          </Empty>
+        ) : (
+          <div className="overflow-hidden rounded-lg border border-white/10">
+            <table className="w-full text-sm">
+              <thead className="bg-white/5 text-left text-zinc-400">
+                <tr>
+                  <th className="px-4 py-2">Market</th>
+                  <th className="px-4 py-2">Side</th>
+                  <th className="px-4 py-2 text-right">Size</th>
+                  <th className="px-4 py-2 text-right">Entry</th>
+                  <th className="px-4 py-2 text-right">Mark</th>
+                  <th className="px-4 py-2 text-right">Liq.</th>
+                  <th className="px-4 py-2 text-right">Margin</th>
+                  <th className="px-4 py-2 text-right">uPnL</th>
+                  <th className="px-4 py-2" />
+                </tr>
+              </thead>
+              <tbody>
+                {positions.map((p) => (
+                  <tr key={p.market_id} className="border-t border-white/5">
+                    <td className="px-4 py-2">
+                      <Link href={`/markets/${p.ticker}`} className="font-medium text-emerald-300">
+                        {p.ticker}
+                      </Link>
+                      <span className="ml-2 tnum text-xs text-zinc-500">{p.leverage}×</span>
+                    </td>
+                    <td className={`px-4 py-2 ${p.dir === 1 ? "text-emerald-400" : "text-rose-400"}`}>
+                      {p.dir === 1 ? "LONG" : "SHORT"}
+                    </td>
+                    <td className="tnum px-4 py-2 text-right">{fmt(p.size)}</td>
+                    <td className="tnum px-4 py-2 text-right">{fmt(p.entry)}</td>
+                    <td className="tnum px-4 py-2 text-right">{fmt(p.mark)}</td>
+                    <td className="tnum px-4 py-2 text-right text-amber-300/80">
+                      {p.liq_price ? fmt(p.liq_price) : "—"}
+                    </td>
+                    <td className="tnum px-4 py-2 text-right text-zinc-400">{fmt(p.equity)}</td>
+                    <td className={`tnum px-4 py-2 text-right ${p.upnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                      {p.upnl >= 0 ? "+" : ""}
+                      {fmt(p.upnl)}
+                    </td>
+                    <td className="px-4 py-2 text-right">
+                      <ClosePositionButton marketId={p.market_id} ticker={p.ticker} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section>
+        <h2 className="mb-3 text-lg font-semibold">Open orders</h2>
+        {openOrders.length === 0 ? (
+          <Empty>No open orders.</Empty>
+        ) : (
+          <div className="overflow-hidden rounded-lg border border-white/10">
+            <table className="w-full text-sm">
+              <thead className="bg-white/5 text-left text-zinc-400">
+                <tr>
+                  <th className="px-4 py-2">Market</th>
+                  <th className="px-4 py-2">Side</th>
+                  <th className="px-4 py-2">Kind</th>
+                  <th className="px-4 py-2 text-right">Price</th>
+                  <th className="px-4 py-2 text-right">Remaining</th>
+                  <th className="px-4 py-2" />
+                </tr>
+              </thead>
+              <tbody>
+                {openOrders.map((o) => (
+                  <tr key={o.id} className="border-t border-white/5">
+                    <td className="px-4 py-2">
+                      <Link href={`/markets/${o.ticker}`} className="font-medium text-emerald-300">
+                        {o.ticker}
+                      </Link>
+                    </td>
+                    <td className={`px-4 py-2 ${o.side === "BUY" ? "text-emerald-400" : "text-rose-400"}`}>
+                      {o.side === "BUY" ? "Long/Buy" : "Short/Sell"}
+                    </td>
+                    <td className="px-4 py-2 text-zinc-400">
+                      {o.role === "OPEN" ? `Open ${o.leverage}×` : "Close"}
+                    </td>
+                    <td className="tnum px-4 py-2 text-right">{o.price ? fmt(o.price) : "mkt"}</td>
+                    <td className="tnum px-4 py-2 text-right">{fmt(o.quantity - o.filled)}</td>
+                    <td className="px-4 py-2 text-right">
+                      <CancelOrderButton orderId={o.id} ticker={o.ticker} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function Card({ label, value, accent }: { label: string; value: string; accent?: "emerald" }) {
+  return (
+    <div className="rounded-lg border border-white/10 bg-[#0d1117] p-4">
+      <p className="text-xs uppercase tracking-wide text-zinc-500">{label}</p>
+      <p className={`tnum mt-1 text-2xl font-semibold ${accent === "emerald" ? "text-emerald-400" : ""}`}>
+        {value}
+      </p>
+    </div>
+  );
+}
+
+function Empty({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="rounded-lg border border-dashed border-white/10 px-4 py-8 text-center text-sm text-zinc-500">
+      {children}
     </div>
   );
 }
