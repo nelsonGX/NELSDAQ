@@ -8,8 +8,11 @@ import {
   cancelOrder,
   closePositionMarket,
   createMarket,
+  depositLp,
   ExchangeError,
+  placeNetOrder,
   placeOrder,
+  withdrawLp,
 } from "@/lib/exchange/engine";
 import { CashoutError, processCashout, recordPendingTopup } from "@/lib/wallet";
 import type { OrderRole, OrderType, Side } from "@/lib/exchange/types";
@@ -60,18 +63,19 @@ export async function placeOrderAction(
   try {
     const user = await requireUser();
     const ticker = String(formData.get("ticker") ?? "");
-    const role = String(formData.get("role")) as OrderRole;
+    const roleRaw = String(formData.get("role") ?? "");
+    const role = (roleRaw === "OPEN" || roleRaw === "CLOSE" ? roleRaw : null) as OrderRole | null;
     const type = String(formData.get("type")) as OrderType;
     const priceRaw = (formData.get("price") as string)?.trim();
-    const result = placeOrder(user.sub, {
+    const orderInput: Omit<Parameters<typeof placeNetOrder>[1], "role"> = {
       marketId: Number(formData.get("marketId")),
       side: String(formData.get("side")) as Side,
-      role,
       type,
-      leverage: role === "OPEN" ? Number(formData.get("leverage")) : undefined,
+      leverage: role !== "CLOSE" ? Number(formData.get("leverage")) : undefined,
       price: type === "LIMIT" && priceRaw ? Number(priceRaw) : undefined,
       quantity: Number(formData.get("quantity")),
-    });
+    };
+    const result = role ? placeOrder(user.sub, { ...orderInput, role }) : placeNetOrder(user.sub, orderInput);
     revalidatePath(`/markets/${ticker}`);
     revalidatePath("/");
 
@@ -161,6 +165,40 @@ export async function cashoutAction(
     revalidatePath("/wallet");
     revalidatePath("/");
     return { ok: true, message: "Cash-out complete — credits returned to your group wallet." };
+  } catch (e) {
+    return { error: friendly(e) };
+  }
+}
+
+export async function depositLpAction(
+  _prev: ActionState,
+  formData: FormData
+): Promise<ActionState> {
+  try {
+    const user = await requireUser();
+    const amount = Number(formData.get("amount"));
+    depositLp(user.sub, amount);
+    revalidatePath("/wallet");
+    revalidatePath("/markets");
+    revalidatePath("/");
+    return { ok: true, message: `Deposited ${amount.toLocaleString()} cr to LP.` };
+  } catch (e) {
+    return { error: friendly(e) };
+  }
+}
+
+export async function withdrawLpAction(
+  _prev: ActionState,
+  formData: FormData
+): Promise<ActionState> {
+  try {
+    const user = await requireUser();
+    const amount = Number(formData.get("amount"));
+    withdrawLp(user.sub, amount);
+    revalidatePath("/wallet");
+    revalidatePath("/markets");
+    revalidatePath("/");
+    return { ok: true, message: `Withdrew ${amount.toLocaleString()} cr from LP.` };
   } catch (e) {
     return { error: friendly(e) };
   }

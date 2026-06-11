@@ -1,8 +1,9 @@
 import { redirect } from "next/navigation";
 import { getCurrentUser, getLiveUserInfo } from "@/lib/auth/session";
 import { getCashBalance, getLedger } from "@/lib/exchange/queries";
+import { getLpPoolView } from "@/lib/exchange/engine";
 import { credits } from "@/lib/format";
-import { CashoutForm, TopupForm } from "@/components/wallet-forms";
+import { CashoutForm, LpDepositForm, LpWithdrawForm, TopupForm } from "@/components/wallet-forms";
 
 const TOPUP_BANNER: Record<string, { text: string; tone: "up" | "down" | "neutral" }> = {
   success: { text: "Top-up complete — your cash balance has been updated.", tone: "up" },
@@ -20,6 +21,9 @@ const LABELS: Record<string, string> = {
   CASHOUT_REFUND: "Cash-out refund",
   ORDER_HOLD: "Margin posted",
   ORDER_REFUND: "Margin refund",
+  LP_DEPOSIT: "LP deposit",
+  LP_WITHDRAW: "LP withdrawal",
+  LP_FUNDING: "LP funding",
   CLOSE_PNL: "Position closed",
   ADL: "Auto-deleverage",
   LIQUIDATION: "Liquidation",
@@ -38,6 +42,7 @@ export default async function WalletPage(props: {
   const cash = getCashBalance(user.sub);
   const info = await getLiveUserInfo();
   const ledger = getLedger(user.sub, 50);
+  const lp = getLpPoolView(user.sub);
 
   return (
     <div className="space-y-8">
@@ -60,11 +65,16 @@ export default async function WalletPage(props: {
         </p>
       )}
 
-      <section className="grid gap-4 sm:grid-cols-2">
+      <section className="grid gap-4 sm:grid-cols-3">
         <div className="card p-5">
           <p className="eyebrow">NELSDAQ cash</p>
           <p className="tnum mt-2 text-3xl font-semibold text-brand">{credits(cash)}</p>
           <p className="mt-1 text-xs text-faint">Available to trade with</p>
+        </div>
+        <div className="card p-5">
+          <p className="eyebrow">LP shares</p>
+          <p className="tnum mt-2 text-3xl font-semibold">{credits(lp.userShares)}</p>
+          <p className="mt-1 text-xs text-faint">Your liquidity provider claim</p>
         </div>
         <div className="card p-5">
           <p className="eyebrow">Group credits</p>
@@ -85,6 +95,29 @@ export default async function WalletPage(props: {
           <h2 className="mb-1 font-semibold">Cash out</h2>
           <p className="mb-4 text-xs text-faint">Send NELSDAQ cash back to credits.</p>
           <CashoutForm />
+        </div>
+      </section>
+
+      <section className="grid gap-5 lg:grid-cols-3">
+        <div className="card p-6 lg:col-span-1">
+          <h2 className="mb-1 font-semibold text-brand">Liquidity provider</h2>
+          <dl className="mt-4 space-y-2 text-sm">
+            <LpRow label="Pool value" value={credits(lp.poolValue)} />
+            <LpRow label="Free cash" value={credits(lp.freeCash)} />
+            <LpRow label="Reserved" value={credits(lp.reserved)} />
+            <LpRow label="Position equity" value={credits(lp.equity)} />
+            <LpRow label="Total shares" value={credits(lp.totalShares)} />
+          </dl>
+        </div>
+        <div className="card p-6">
+          <h2 className="mb-1 font-semibold">Deposit to LP</h2>
+          <p className="mb-4 text-xs text-faint">Moves available NELSDAQ cash into shared market-making capital.</p>
+          <LpDepositForm />
+        </div>
+        <div className="card p-6">
+          <h2 className="mb-1 font-semibold">Withdraw from LP</h2>
+          <p className="mb-4 text-xs text-faint">Withdraws free LP cash. Capital in open LP positions stays locked.</p>
+          <LpWithdrawForm />
         </div>
       </section>
 
@@ -133,6 +166,15 @@ export default async function WalletPage(props: {
           </div>
         )}
       </section>
+    </div>
+  );
+}
+
+function LpRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex justify-between gap-3">
+      <dt className="text-faint">{label}</dt>
+      <dd className="tnum text-right">{value}</dd>
     </div>
   );
 }

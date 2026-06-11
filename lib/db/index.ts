@@ -187,6 +187,27 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_unique_lp_funding
   ON ledger(user_sub, type, ref)
   WHERE type = 'LP_FUNDING' AND ref IS NOT NULL;
 
+-- User deposits into the shared internal liquidity provider. Shares are a claim
+-- on the provider account's free cash/positions, not an extra asset in totals.
+CREATE TABLE IF NOT EXISTS lp_shares (
+  user_sub   TEXT PRIMARY KEY REFERENCES users(sub),
+  shares     INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS trg_lp_shares_nonnegative_insert
+BEFORE INSERT ON lp_shares
+WHEN NEW.shares < 0
+BEGIN
+  SELECT RAISE(ABORT, 'lp_shares.shares must be non-negative');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_lp_shares_nonnegative_update
+BEFORE UPDATE OF shares ON lp_shares
+WHEN NEW.shares < 0
+BEGIN
+  SELECT RAISE(ABORT, 'lp_shares.shares must be non-negative');
+END;
+
 -- Top-ups and cash-outs. intent_id is the provider pay-intent id (top-up) or our
 -- generated payout ref (cash-out). credited guards against double-applying value.
 CREATE TABLE IF NOT EXISTS payments (

@@ -3,7 +3,17 @@ import { rmSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { db } from "@/lib/db";
-import { ExchangeError, cancelOrder, createMarket, ensureLiquidityProvider, placeOrder } from "@/lib/exchange/engine";
+import {
+  ExchangeError,
+  cancelOrder,
+  createMarket,
+  depositLp,
+  ensureLiquidityProvider,
+  getLpPoolView,
+  placeNetOrder,
+  placeOrder,
+  withdrawLp,
+} from "@/lib/exchange/engine";
 import { maintenanceMargin } from "@/lib/exchange/rules";
 import { getCash } from "@/lib/ledger";
 
@@ -14,6 +24,7 @@ function resetDb(): void {
     DELETE FROM trades;
     DELETE FROM orders;
     DELETE FROM positions;
+    DELETE FROM lp_shares;
     DELETE FROM payments;
     DELETE FROM ledger;
     DELETE FROM markets;
@@ -360,6 +371,25 @@ test("liquidity provider funding is idempotent per market", () => {
   assert.equal(totals().total, before.total);
 });
 
+test("users can deposit and withdraw free liquidity provider capital", () => {
+  const marketId = market();
+  removeLpQuotes(marketId);
+  const houseBefore = getCash("__NELSDAQ_HOUSE__");
+
+  depositLp("bob", 100);
+  assert.equal(getCash("bob"), 9_900);
+  assert.ok(getCash("__NELSDAQ_HOUSE__") >= houseBefore);
+  assert.equal(getLpPoolView("bob").userShares, 100);
+  assert.equal(totals().total, 30_000);
+
+  ensureLiquidityProvider(marketId);
+  withdrawLp("bob", 50);
+
+  assert.equal(getCash("bob"), 9_950);
+  assert.equal(getLpPoolView("bob").userShares, 50);
+  assertExchangeInvariants();
+});
+
 test("database rejects impossible exchange states", () => {
   const marketId = market();
 
@@ -449,7 +479,7 @@ test("liquidity provider remains finite under repeated one-sided flow", () => {
   assert.ok(getCash("__NELSDAQ_HOUSE__") >= 0);
 });
 
-test("wide price moves that would bankrupt an existing position are rejected", () => {
+test("wide price moves liquidate breached positions instead of rejecting", () => {
   const marketId = market();
   removeLpQuotes(marketId);
   openLimit("alice", marketId, "SELL", 100, 50, 25);
@@ -457,13 +487,14 @@ test("wide price moves that would bankrupt an existing position are rejected", (
   openLimit("cara", marketId, "SELL", 120, 1, 1);
   removeLpQuotes(marketId);
 
-  assert.throws(
-    () => openLimit("bob", marketId, "BUY", 120, 1, 1),
-    (error) => error instanceof ExchangeError && error.message.includes("maintenance margin")
-  );
+  const result = openLimit("bob", marketId, "BUY", 120, 1, 1);
 
-  assert.equal((db.prepare("SELECT mark_price FROM markets WHERE id = ?").get(marketId) as { mark_price: number }).mark_price, 100);
+  assert.equal(result.status, "FILLED");
+  assert.equal(result.liquidations, 1);
+  assert.equal((db.prepare("SELECT mark_price FROM markets WHERE id = ?").get(marketId) as { mark_price: number }).mark_price, 120);
+  assert.deepEqual(positions().filter((p) => p.user_sub === "alice"), []);
   assert.equal(totals().total, 30_000);
+  assertExchangeInvariants();
 });
 
 test("closing against another user releases marked equity and conserves value", () => {
@@ -515,6 +546,53 @@ test("opposite exposure must be reduce-only through a close order", () => {
   assert.equal(close.status, "OPEN");
   assert.equal(close.remaining, 5);
   assert.equal(totals().total, 30_000);
+});
+
+test("net orders reduce opposite exposure before opening the new direction", () => {
+  const marketId = market();
+  removeLpQuotes(marketId);
+  openLimit("alice", marketId, "SELL", 100, 5, 5);
+  openLimit("bob", marketId, "BUY", 100, 5, 5);
+  removeLpQuotes(marketId);
+  openLimit("cara", marketId, "BUY", 100, 8, 5);
+
+  const result = placeNetOrder("bob", {
+    marketId,
+    side: "SELL",
+    type: "LIMIT",
+    price: 100,
+    quantity: 8,
+    leverage: 5,
+  });
+
+  assert.equal(result.status, "FILLED");
+  assert.equal(result.filled, 8);
+  assert.deepEqual(positions().filter((p) => p.user_sub === "bob"), [{ user_sub: "bob", market_id: marketId, size: -3 }]);
+  assertExchangeInvariants();
+});
+
+test("net orders do not open the new direction unless the close fully fills", () => {
+  const marketId = market();
+  removeLpQuotes(marketId);
+  openLimit("alice", marketId, "SELL", 100, 5, 5);
+  openLimit("bob", marketId, "BUY", 100, 5, 5);
+  removeLpQuotes(marketId);
+  openLimit("cara", marketId, "BUY", 100, 3, 5);
+
+  const result = placeNetOrder("bob", {
+    marketId,
+    side: "SELL",
+    type: "LIMIT",
+    price: 100,
+    quantity: 8,
+    leverage: 5,
+  });
+
+  assert.equal(result.status, "OPEN");
+  assert.equal(result.filled, 3);
+  assert.equal(result.remaining, 2);
+  assert.deepEqual(positions().filter((p) => p.user_sub === "bob"), [{ user_sub: "bob", market_id: marketId, size: 2 }]);
+  assertExchangeInvariants();
 });
 
 test("randomized order flow preserves exchange invariants", () => {

@@ -40,7 +40,7 @@ const INTERVALS = [
 const UP = "#2ebd85";
 const DOWN = "#f6465d";
 
-/** Aggregate trades into OHLC buckets (only buckets that have trades). */
+/** Aggregate trades into OHLC buckets. Missing intervals are filled flat from the last close. */
 function bucketize(trades: TradePoint[], bucketMs: number): Candle[] {
   if (trades.length === 0) return [];
   const map = new Map<number, Candle>();
@@ -57,6 +57,62 @@ function bucketize(trades: TradePoint[], bucketMs: number): Candle[] {
     }
   }
   return [...map.values()].sort((a, b) => a.time - b.time);
+}
+
+function buildChartData(candles: Candle[], bucketMs: number): {
+  candleData: CandlestickData<UTCTimestamp>[];
+  volumeData: HistogramData<UTCTimestamp>[];
+} {
+  if (candles.length === 0) return { candleData: [], volumeData: [] };
+
+  const byTime = new Map(candles.map((c) => [c.time, c]));
+  const first = candles[0].time;
+  const last = candles[candles.length - 1].time;
+  const candleData: CandlestickData<UTCTimestamp>[] = [];
+  const volumeData: HistogramData<UTCTimestamp>[] = [];
+  let lastClose: number | null = null;
+
+  for (let time = first; time <= last; time += bucketMs) {
+    const utc = (time / 1000) as UTCTimestamp;
+    const c = byTime.get(time);
+
+    if (!c) {
+      const flat = lastClose ?? candles[0].open;
+      candleData.push({
+        time: utc,
+        open: flat,
+        high: flat,
+        low: flat,
+        close: flat,
+      });
+      volumeData.push({
+        time: utc,
+        value: 0,
+        color: "rgba(139,148,158,0.18)",
+      });
+      continue;
+    }
+
+    const open = lastClose ?? c.open;
+    const high = Math.max(open, c.high);
+    const low = Math.min(open, c.low);
+
+    candleData.push({
+      time: utc,
+      open,
+      high,
+      low,
+      close: c.close,
+    });
+    volumeData.push({
+      time: utc,
+      value: c.volume,
+      color: c.close >= open ? "rgba(46,189,133,0.45)" : "rgba(246,70,93,0.45)",
+    });
+    lastClose = c.close;
+  }
+
+  return { candleData, volumeData };
 }
 
 /** Default interval: aim for a readable number of candles given the data's span. */
@@ -95,6 +151,7 @@ export function CandleChart({ trades }: { trades: TradePoint[] }) {
   const [ivIndex, setIvIndex] = useState(() => defaultIntervalIndex(trades));
   const interval = INTERVALS[ivIndex];
   const candles = useMemo(() => bucketize(trades, interval.ms), [trades, interval.ms]);
+  const { candleData, volumeData } = useMemo(() => buildChartData(candles, interval.ms), [candles, interval.ms]);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -201,22 +258,8 @@ export function CandleChart({ trades }: { trades: TradePoint[] }) {
     const vs = volRef.current;
     if (!cs || !vs) return;
 
-    cs.setData(
-      candles.map((c) => ({
-        time: (c.time / 1000) as UTCTimestamp,
-        open: c.open,
-        high: c.high,
-        low: c.low,
-        close: c.close,
-      }))
-    );
-    vs.setData(
-      candles.map((c) => ({
-        time: (c.time / 1000) as UTCTimestamp,
-        value: c.volume,
-        color: c.close >= c.open ? "rgba(46,189,133,0.45)" : "rgba(246,70,93,0.45)",
-      }))
-    );
+    cs.setData(candleData);
+    vs.setData(volumeData);
 
     // Only auto-fit on first load and when the interval changes — not on every
     // live refresh, so the user's zoom/pan is preserved while watching.
@@ -224,11 +267,18 @@ export function CandleChart({ trades }: { trades: TradePoint[] }) {
       chartRef.current?.timeScale().fitContent();
       fittedFor.current = ivIndex;
     }
-  }, [candles, ivIndex]);
+  }, [candleData, candles.length, ivIndex, volumeData]);
 
-  const last = candles.length > 0 ? candles[candles.length - 1] : null;
-  const active: Legend | null =
-    hovered ?? (last ? { ...last } : null);
+  const lastCandle = candleData.length > 0 ? candleData[candleData.length - 1] : null;
+  const lastVolume = volumeData.length > 0 ? volumeData[volumeData.length - 1] : null;
+  const active: Legend | null = hovered ?? (lastCandle ? {
+    open: lastCandle.open,
+    high: lastCandle.high,
+    low: lastCandle.low,
+    close: lastCandle.close,
+    volume: lastVolume?.value ?? 0,
+    time: Number(lastCandle.time) * 1000,
+  } : null);
 
   return (
     <div className="card p-4">

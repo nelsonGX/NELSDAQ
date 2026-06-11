@@ -65,7 +65,6 @@ export function TradePanel({
   asks: Level[];
 }) {
   const [state, action, pending] = useActionState(placeOrderAction, initial);
-  const [role, setRole] = useState<"OPEN" | "CLOSE">("OPEN");
   const [side, setSide] = useState<"BUY" | "SELL">("BUY");
   const [type, setType] = useState<"LIMIT" | "MARKET">("LIMIT");
   const [leverage, setLeverage] = useState(5);
@@ -74,14 +73,13 @@ export function TradePanel({
 
   const qtyN = num(qty);
   const priceN = num(price);
-
-  // CLOSE is reduce-only; its side is forced opposite the open position.
-  const effectiveSide =
-    role === "CLOSE" && position ? (position.dir === 1 ? "SELL" : "BUY") : side;
-  const dir: Dir = effectiveSide === "BUY" ? 1 : -1;
+  const dir: Dir = side === "BUY" ? 1 : -1;
+  const oppositePosition = position != null && position.dir !== dir;
+  const closingQty = oppositePosition ? Math.min(qtyN, position.size) : 0;
+  const openingQty = qtyN - closingQty;
 
   // BUY consumes asks, SELL consumes bids.
-  const restingForSide = effectiveSide === "BUY" ? asks : bids;
+  const restingForSide = side === "BUY" ? asks : bids;
   const quote = useMemo(
     () => quoteFill(restingForSide, qtyN),
     [restingForSide, qtyN]
@@ -92,39 +90,35 @@ export function TradePanel({
     type === "LIMIT" ? priceN || markPrice : quote.avg ?? markPrice;
 
   const margin =
-    role === "OPEN" && qtyN > 0 ? initialMargin(qtyN, refPrice, leverage) : 0;
+    openingQty > 0 ? initialMargin(openingQty, refPrice, leverage) : 0;
   const notional = qtyN * refPrice;
 
   const liqPreview =
-    role === "OPEN" && qtyN > 0
-      ? liquidationPrice(dir, qtyN, refPrice, margin)
+    openingQty > 0
+      ? liquidationPrice(dir, openingQty, refPrice, margin)
       : null;
 
   // Max contracts the current cash + leverage can open at the reference price.
   const maxByCash =
     refPrice > 0 ? Math.floor((cash * leverage) / refPrice) : 0;
-  const maxQty = role === "OPEN" ? maxByCash : position?.size ?? 0;
+  const maxQty = (oppositePosition ? position.size : 0) + maxByCash;
 
   // ── Validation ──────────────────────────────────────────────────
   const limitOutOfBand =
     type === "LIMIT" && priceN > 0 && (priceN < band.lo || priceN > band.hi);
-  const overCash = role === "OPEN" && margin > cash;
-  const overPosition = role === "CLOSE" && position != null && qtyN > position.size;
+  const overCash = margin > cash;
   const marketThin =
     type === "MARKET" && qtyN > 0 && !quote.complete;
-  const noClose = role === "CLOSE" && !position;
 
   const blocked =
     pending ||
     qtyN <= 0 ||
-    noClose ||
     overCash ||
-    overPosition ||
     (type === "LIMIT" && priceN <= 0) ||
     limitOutOfBand;
 
   const setSizePct = (pct: number) => {
-    const base = role === "OPEN" ? maxByCash : position?.size ?? 0;
+    const base = maxQty;
     setQty(String(Math.max(0, Math.floor(base * pct))));
   };
 
@@ -164,74 +158,11 @@ export function TradePanel({
       <form action={action} className="card flex flex-col gap-4 p-4">
         <input type="hidden" name="marketId" value={marketId} />
         <input type="hidden" name="ticker" value={ticker} />
-        <input type="hidden" name="role" value={role} />
-        <input type="hidden" name="side" value={effectiveSide} />
+        <input type="hidden" name="side" value={side} />
         <input type="hidden" name="type" value={type} />
         <input type="hidden" name="leverage" value={leverage} />
 
-        <div className="seg w-full">
-          {(["OPEN", "CLOSE"] as const).map((r) => (
-            <button
-              key={r}
-              type="button"
-              onClick={() => setRole(r)}
-              data-active={role === r}
-              className="seg-item flex-1"
-            >
-              {r === "OPEN" ? "Open" : "Close"}
-            </button>
-          ))}
-        </div>
-
-        {role === "OPEN" ? (
-          <>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setSide("BUY")}
-                className={side === "BUY" ? "btn btn-up" : "btn btn-ghost text-muted"}
-              >
-                Long
-              </button>
-              <button
-                type="button"
-                onClick={() => setSide("SELL")}
-                className={side === "SELL" ? "btn btn-down" : "btn btn-ghost text-muted"}
-              >
-                Short
-              </button>
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between text-sm">
-                <span className="text-muted">Leverage</span>
-                <span className="tnum font-semibold">{leverage}×</span>
-              </div>
-              <input
-                type="range"
-                min={1}
-                max={RULES.MAX_LEVERAGE}
-                step={1}
-                value={leverage}
-                onChange={(e) => setLeverage(Number(e.target.value))}
-                className="mt-2 w-full"
-              />
-              <div className="mt-1.5 flex gap-1.5">
-                {[1, 5, 10, 25].map((l) => (
-                  <button
-                    key={l}
-                    type="button"
-                    onClick={() => setLeverage(l)}
-                    data-active={leverage === l}
-                    className="seg-item flex-1 text-center text-xs"
-                  >
-                    {l}×
-                  </button>
-                ))}
-              </div>
-            </div>
-          </>
-        ) : position ? (
+        {position ? (
           <div className="rounded-lg bg-white/[0.04] px-3 py-2.5 text-sm">
             <div className="flex items-center justify-between">
               <span className={position.dir === 1 ? "text-up" : "text-down"}>
@@ -240,11 +171,53 @@ export function TradePanel({
               <span className="tnum text-faint">entry {position.entry.toLocaleString()}</span>
             </div>
           </div>
-        ) : (
-          <p className="rounded-lg border border-line px-3 py-2.5 text-sm text-muted">
-            You have no position in {ticker} to close.
-          </p>
-        )}
+        ) : null}
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => setSide("BUY")}
+            className={side === "BUY" ? "btn btn-up" : "btn btn-ghost text-muted"}
+          >
+            Long
+          </button>
+          <button
+            type="button"
+            onClick={() => setSide("SELL")}
+            className={side === "SELL" ? "btn btn-down" : "btn btn-ghost text-muted"}
+          >
+            Short
+          </button>
+        </div>
+
+        <div>
+          <div className="flex items-center justify-between text-sm">
+            <span className="text-muted">Leverage</span>
+            <span className="tnum font-semibold">{leverage}×</span>
+          </div>
+          <input
+            type="range"
+            min={1}
+            max={RULES.MAX_LEVERAGE}
+            step={1}
+            value={leverage}
+            onChange={(e) => setLeverage(Number(e.target.value))}
+            className="mt-2 w-full"
+          />
+          <div className="mt-1.5 flex gap-1.5">
+            {[1, 5, 10, 25].map((l) => (
+              <button
+                key={l}
+                type="button"
+                onClick={() => setLeverage(l)}
+                data-active={leverage === l}
+                className="seg-item flex-1 text-center text-xs"
+              >
+                {l}×
+              </button>
+            ))}
+          </div>
+        </div>
 
         <div className="seg w-full">
           {(["LIMIT", "MARKET"] as const).map((t) => (
@@ -303,13 +276,10 @@ export function TradePanel({
             required
             value={qty}
             onChange={(e) => setQty(e.target.value)}
-            className={`input tnum mt-1 ${overCash || overPosition ? "border-down" : ""}`}
+            className={`input tnum mt-1 ${overCash ? "border-down" : ""}`}
           />
           <div className="mt-1.5 flex gap-1.5">
-            {(role === "OPEN"
-              ? ([0.25, 0.5, 0.75, 1] as const)
-              : ([0.25, 0.5, 0.75, 1] as const)
-            ).map((p) => (
+            {([0.25, 0.5, 0.75, 1] as const).map((p) => (
               <button
                 key={p}
                 type="button"
@@ -325,20 +295,26 @@ export function TradePanel({
         {/* ── Live summary ── */}
         <dl className="space-y-1.5 rounded-lg bg-black/20 px-3 py-2.5 text-xs">
           <Row label="Order value" value={`${notional.toLocaleString()} cr`} />
+          {closingQty > 0 && (
+            <Row label="Closes first" value={`${closingQty.toLocaleString()} contracts`} />
+          )}
+          {openingQty > 0 && closingQty > 0 && (
+            <Row label="Then opens" value={`${openingQty.toLocaleString()} contracts`} />
+          )}
           {type === "MARKET" && qtyN > 0 && (
             <Row
               label="Est. fill price"
               value={quote.avg ? `${quote.avg.toLocaleString()} cr` : "—"}
             />
           )}
-          {role === "OPEN" && (
+          {openingQty > 0 && (
             <Row
               label="Margin required"
               value={`${margin.toLocaleString()} cr`}
               tone={overCash ? "down" : undefined}
             />
           )}
-          {role === "OPEN" && liqPreview != null && (
+          {openingQty > 0 && liqPreview != null && (
             <Row
               label="Maintenance"
               value={`${liqPreview.toLocaleString()} cr`}
@@ -352,7 +328,6 @@ export function TradePanel({
         {overCash && (
           <Warn>Not enough cash for this margin. Lower size or raise leverage.</Warn>
         )}
-        {overPosition && <Warn>Size exceeds your open position.</Warn>}
         {marketThin && (
           <Warn>
             Only {quote.filled.toLocaleString()} fillable now — the rest won&apos;t
@@ -362,13 +337,11 @@ export function TradePanel({
 
         <button
           disabled={blocked}
-          className={`btn w-full py-3 ${effectiveSide === "BUY" ? "btn-up" : "btn-down"}`}
+          className={`btn w-full py-3 ${side === "BUY" ? "btn-up" : "btn-down"}`}
         >
           {pending
             ? "Working…"
-            : role === "OPEN"
-              ? `${side === "BUY" ? "Long" : "Short"} ${ticker} ${leverage}×`
-              : `Close ${ticker}`}
+            : `${side === "BUY" ? "Long" : "Short"} ${ticker}${openingQty > 0 ? ` ${leverage}×` : ""}`}
         </button>
 
         {state.error && <p className="text-sm text-down">{state.error}</p>}

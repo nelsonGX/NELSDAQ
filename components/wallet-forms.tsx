@@ -1,7 +1,13 @@
 "use client";
 
 import { useActionState } from "react";
-import { cashoutAction, startTopupAction, type ActionState } from "@/app/actions";
+import {
+  cashoutAction,
+  depositLpAction,
+  startTopupAction,
+  withdrawLpAction,
+  type ActionState,
+} from "@/app/actions";
 
 const initial: ActionState = {};
 
@@ -53,6 +59,56 @@ export function CashoutForm() {
       </p>
       <button disabled={pending} className="btn btn-ghost w-full py-2.5">
         {pending ? "Processing…" : "Cash out"}
+      </button>
+      {state.error && <p className="text-sm text-down">{state.error}</p>}
+      {state.ok && <p className="text-sm text-up">{state.message}</p>}
+    </form>
+  );
+}
+
+export function LpDepositForm() {
+  const [state, action, pending] = useActionState(depositLpAction, initial);
+  return (
+    <form action={action} className="space-y-3">
+      <label className="block">
+        <span className="field-label">Cash to deposit</span>
+        <input
+          name="amount"
+          type="number"
+          min={1}
+          step={1}
+          required
+          placeholder="100"
+          className="input tnum"
+        />
+      </label>
+      <button disabled={pending} className="btn btn-primary w-full py-2.5">
+        {pending ? "Depositing..." : "Deposit to LP"}
+      </button>
+      {state.error && <p className="text-sm text-down">{state.error}</p>}
+      {state.ok && <p className="text-sm text-up">{state.message}</p>}
+    </form>
+  );
+}
+
+export function LpWithdrawForm() {
+  const [state, action, pending] = useActionState(withdrawLpAction, initial);
+  return (
+    <form action={action} className="space-y-3">
+      <label className="block">
+        <span className="field-label">LP credits to withdraw</span>
+        <input
+          name="amount"
+          type="number"
+          min={1}
+          step={1}
+          required
+          placeholder="100"
+          className="input tnum"
+        />
+      </label>
+      <button disabled={pending} className="btn btn-ghost w-full py-2.5">
+        {pending ? "Withdrawing..." : "Withdraw from LP"}
       </button>
       {state.error && <p className="text-sm text-down">{state.error}</p>}
       {state.ok && <p className="text-sm text-up">{state.message}</p>}

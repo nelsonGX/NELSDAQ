@@ -25,6 +25,45 @@ const LP_ORDER_SIZE = 1;
 const LP_SPREAD = 0.01;
 const now = () => Date.now();
 
+export interface LpPoolView {
+  userShares: number;
+  totalShares: number;
+  freeCash: number;
+  reserved: number;
+  equity: number;
+  poolValue: number;
+  withdrawable: number;
+}
+
+function emptyPlaceOrderResult(): PlaceOrderResult {
+  return {
+    orderId: 0,
+    filled: 0,
+    remaining: 0,
+    status: "CANCELLED",
+    avgPrice: null,
+    trades: [],
+    liquidations: 0,
+  };
+}
+
+function combinePlaceOrderResults(first: PlaceOrderResult, second: PlaceOrderResult): PlaceOrderResult {
+  const trades = [...first.trades, ...second.trades];
+  const filled = first.filled + second.filled;
+  const avgPrice =
+    filled > 0 ? Math.round(trades.reduce((sum, fill) => sum + fill.price * fill.quantity, 0) / filled) : null;
+
+  return {
+    orderId: second.orderId || first.orderId,
+    filled,
+    remaining: first.remaining + second.remaining,
+    status: second.remaining > 0 || first.remaining > 0 ? "OPEN" : filled > 0 ? "FILLED" : "CANCELLED",
+    avgPrice,
+    trades,
+    liquidations: first.liquidations + second.liquidations,
+  };
+}
+
 function sign(n: number): Dir {
   return n >= 0 ? 1 : -1;
 }
@@ -47,6 +86,69 @@ function ensureHouse(): void {
   ).run(HOUSE_SUB);
 }
 
+function getLpShares(userSub: string): number {
+  const row = db.prepare("SELECT shares FROM lp_shares WHERE user_sub = ?").get(userSub) as
+    | { shares: number }
+    | undefined;
+  return row?.shares ?? 0;
+}
+
+function getTotalLpShares(): number {
+  return (
+    (db.prepare("SELECT COALESCE(SUM(shares), 0) AS shares FROM lp_shares").get() as { shares: number }).shares ?? 0
+  );
+}
+
+function setLpShares(userSub: string, shares: number): void {
+  const t = now();
+  if (shares <= 0) {
+    db.prepare("DELETE FROM lp_shares WHERE user_sub = ?").run(userSub);
+    return;
+  }
+  db.prepare(
+    `INSERT INTO lp_shares (user_sub, shares, created_at, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_sub) DO UPDATE SET shares = excluded.shares, updated_at = excluded.updated_at`
+  ).run(userSub, Math.round(shares), t, t);
+}
+
+function getHouseReserved(): number {
+  return (
+    (
+      db.prepare("SELECT COALESCE(SUM(reserved), 0) AS reserved FROM orders WHERE user_sub = ? AND status = 'OPEN'").get(
+        HOUSE_SUB
+      ) as { reserved: number }
+    ).reserved ?? 0
+  );
+}
+
+function getHouseEquity(): number {
+  return (
+    (
+      db.prepare("SELECT COALESCE(SUM(equity), 0) AS equity FROM positions WHERE user_sub = ?").get(HOUSE_SUB) as {
+        equity: number;
+      }
+    ).equity ?? 0
+  );
+}
+
+export function getLpPoolView(userSub: string): LpPoolView {
+  ensureHouse();
+  const freeCash = getCash(HOUSE_SUB);
+  const reserved = getHouseReserved();
+  const equity = getHouseEquity();
+  const poolValue = freeCash + reserved + equity;
+  return {
+    userShares: getLpShares(userSub),
+    totalShares: getTotalLpShares(),
+    freeCash,
+    reserved,
+    equity,
+    poolValue,
+    withdrawable: freeCash,
+  };
+}
+
 function addFund(delta: number): void {
   db.prepare("UPDATE insurance_fund SET balance = MAX(0, balance + ?) WHERE id = 1").run(delta);
 }
@@ -54,6 +156,14 @@ function addFund(delta: number): void {
 function getFund(): number {
   return (db.prepare("SELECT balance FROM insurance_fund WHERE id = 1").get() as { balance: number })
     .balance;
+}
+
+function spendFund(amount: number): number {
+  const covered = Math.min(amount, getFund());
+  if (covered > 0) {
+    db.prepare("UPDATE insurance_fund SET balance = balance - ? WHERE id = 1").run(covered);
+  }
+  return covered;
 }
 
 function transferFundToLp(amount: number, ref: string): void {
@@ -70,13 +180,14 @@ function getPosition(sub: string, marketId: number): Position | undefined {
 }
 
 function writePosition(p: Position): void {
-  if (p.size === 0 || p.equity <= 0) {
+  if (p.size === 0) {
     db.prepare("DELETE FROM positions WHERE user_sub = ? AND market_id = ?").run(
       p.user_sub,
       p.market_id
     );
     return;
   }
+  if (p.equity <= 0) throw new ExchangeError("Position equity must stay positive unless liquidated.");
   db.prepare(
     `INSERT INTO positions (user_sub, market_id, size, entry, equity)
      VALUES (@user_sub, @market_id, @size, @entry, @equity)
@@ -157,39 +268,137 @@ export function createMarket(input: CreateMarketInput): Market {
   })();
 }
 
-function markToMarket(marketId: number, prevMark: number, newMark: number): void {
-  if (newMark === prevMark) return;
+function cancelCloseOrdersForPosition(userSub: string, marketId: number): void {
   db.prepare(
-    `UPDATE positions
-       SET equity = equity + (CASE WHEN size > 0 THEN 1 ELSE -1 END) * (? - ?) * ABS(size)
-     WHERE market_id = ?`
-  ).run(newMark, prevMark, marketId);
+    "UPDATE orders SET status = 'CANCELLED' WHERE user_sub = ? AND market_id = ? AND role = 'CLOSE' AND status = 'OPEN'"
+  ).run(userSub, marketId);
 }
 
-function assertMarkMoveSolvent(marketId: number, prevMark: number, newMark: number): void {
-  if (newMark === prevMark) return;
-  const positions = db
-    .prepare("SELECT * FROM positions WHERE market_id = ? AND user_sub <> ? AND size <> 0")
-    .all(marketId, HOUSE_SUB) as Position[];
+function liquidatePosition(pos: Position, equity: number): void {
+  db.prepare("DELETE FROM positions WHERE user_sub = ? AND market_id = ?").run(pos.user_sub, pos.market_id);
+  cancelCloseOrdersForPosition(pos.user_sub, pos.market_id);
+  if (equity > 0) addFund(Math.round(equity));
+}
 
+function applyHaircut(
+  survivors: { pos: Position; equity: number; maintenance: number; profitable: boolean }[],
+  amount: number,
+  onlyProfitable: boolean
+): number {
+  let remaining = amount;
+  for (const s of survivors) {
+    if (remaining <= 0) break;
+    if (onlyProfitable && !s.profitable) continue;
+    const capacity = Math.max(0, Math.floor(s.equity - s.maintenance - 1));
+    const take = Math.min(capacity, remaining);
+    s.equity -= take;
+    remaining -= take;
+  }
+  return remaining;
+}
+
+function applyMarkMoveAndLiquidations(
+  marketId: number,
+  prevMark: number,
+  newMark: number,
+  protectedSubs = new Set<string>()
+): number {
+  if (newMark === prevMark) return liquidateBreachedPositions(marketId, newMark, protectedSubs);
+  const positions = db
+    .prepare("SELECT * FROM positions WHERE market_id = ? AND size <> 0")
+    .all(marketId) as Position[];
+
+  const survivors: { pos: Position; equity: number; maintenance: number; profitable: boolean }[] = [];
+  let liquidations = 0;
+  let deficit = 0;
   for (const pos of positions) {
     const qty = Math.abs(pos.size);
     const dir = sign(pos.size);
-    const nextEquity = pos.equity + dir * (newMark - prevMark) * qty;
-    if (nextEquity <= maintenanceMargin(qty, newMark)) {
-      throw new ExchangeError(
-        "That price would push an open position past maintenance margin. Choose a price closer to the mark."
-      );
+    const equity = Math.round(pos.equity + dir * (newMark - prevMark) * qty);
+    const maintenance = maintenanceMargin(qty, newMark);
+
+    if (equity <= 0) {
+      liquidations += 1;
+      liquidatePosition(pos, 0);
+      deficit += -equity;
+    } else if (equity <= maintenance && !protectedSubs.has(pos.user_sub)) {
+      liquidations += 1;
+      liquidatePosition(pos, Math.max(0, equity));
+    } else {
+      survivors.push({
+        pos,
+        equity,
+        maintenance,
+        profitable: dir * (newMark - prevMark) > 0,
+      });
     }
   }
+
+  if (deficit > 0) {
+    deficit -= spendFund(deficit);
+  }
+  if (deficit > 0) {
+    deficit = applyHaircut(survivors, deficit, true);
+  }
+  if (deficit > 0) {
+    deficit = applyHaircut(survivors, deficit, false);
+  }
+  if (deficit > 0) {
+    for (const survivor of survivors.splice(0)) {
+      liquidations += 1;
+      liquidatePosition(survivor.pos, Math.max(0, survivor.equity));
+    }
+    deficit -= spendFund(deficit);
+  }
+  if (deficit > 0) {
+    addFund(deficit);
+  }
+
+  for (const survivor of survivors) {
+    writePosition({
+      ...survivor.pos,
+      equity: survivor.equity,
+    });
+  }
+
+  return liquidations;
+}
+
+function liquidateBreachedPositions(marketId: number, mark: number, protectedSubs = new Set<string>()): number {
+  const positions = db
+    .prepare("SELECT * FROM positions WHERE market_id = ? AND size <> 0")
+    .all(marketId) as Position[];
+
+  let liquidations = 0;
+  let deficit = 0;
+  for (const pos of positions) {
+    if (protectedSubs.has(pos.user_sub)) continue;
+    const qty = Math.abs(pos.size);
+    if (pos.equity <= maintenanceMargin(qty, mark)) {
+      liquidations += 1;
+      liquidatePosition(pos, Math.max(0, pos.equity));
+      if (pos.equity < 0) deficit += -pos.equity;
+    }
+  }
+  if (deficit > 0) {
+    deficit -= spendFund(deficit);
+  }
+  if (deficit > 0) {
+    addFund(deficit);
+  }
+  return liquidations;
 }
 
 function closePositionSlice(pos: Position, qty: number, price: number, reason: string): number {
   const closeQ = Math.min(qty, Math.abs(pos.size));
   if (closeQ <= 0) return 0;
 
-  const released = Math.max(0, Math.round((pos.equity * closeQ) / Math.abs(pos.size)));
   const remainingSize = Math.abs(pos.size) - closeQ;
+  const proportionalRelease = Math.max(0, Math.floor((pos.equity * closeQ) / Math.abs(pos.size)));
+  const released =
+    remainingSize === 0
+      ? Math.max(0, Math.round(pos.equity))
+      : Math.max(0, Math.min(proportionalRelease, pos.equity - 1));
   const newSize = remainingSize === 0 ? 0 : sign(pos.size) * remainingSize;
   const newEquity = Math.max(0, pos.equity - released);
 
@@ -421,6 +630,53 @@ export function ensureLiquidityProvider(marketId?: number): void {
   })();
 }
 
+export function depositLp(userSub: string, amount: number): LpPoolView {
+  if (!Number.isInteger(amount) || amount < 1) {
+    throw new ExchangeError("Enter a whole number of credits to deposit.");
+  }
+
+  return db.transaction((): LpPoolView => {
+    ensureHouse();
+    applyCashDelta(userSub, -amount, "LP_DEPOSIT", null, "Deposited to liquidity provider");
+    applyCashDelta(HOUSE_SUB, amount, "LP_DEPOSIT", userSub, "User liquidity deposit");
+    setLpShares(userSub, getLpShares(userSub) + amount);
+    ensureLiquidityProvider();
+    return getLpPoolView(userSub);
+  })();
+}
+
+export function withdrawLp(userSub: string, amount: number): LpPoolView {
+  if (!Number.isInteger(amount) || amount < 1) {
+    throw new ExchangeError("Enter a whole number of credits to withdraw.");
+  }
+
+  return db.transaction((): LpPoolView => {
+    ensureHouse();
+    ensureLiquidityProvider();
+    const markets = db.prepare("SELECT id FROM markets ORDER BY id").all() as { id: number }[];
+    for (const market of markets) cancelLiquidityProviderOrders(market.id);
+
+    const shares = getLpShares(userSub);
+    if (amount > shares) {
+      ensureLiquidityProvider();
+      throw new ExchangeError(`You can withdraw at most ${shares.toLocaleString()} LP credits.`);
+    }
+    const freeCash = getCash(HOUSE_SUB);
+    if (amount > freeCash) {
+      ensureLiquidityProvider();
+      throw new ExchangeError(
+        `Only ${freeCash.toLocaleString()} LP credits are withdrawable right now; the rest is backing positions.`
+      );
+    }
+
+    applyCashDelta(HOUSE_SUB, -amount, "LP_WITHDRAW", userSub, "User liquidity withdrawal");
+    applyCashDelta(userSub, amount, "LP_WITHDRAW", null, "Withdrew from liquidity provider");
+    setLpShares(userSub, shares - amount);
+    ensureLiquidityProvider();
+    return getLpPoolView(userSub);
+  })();
+}
+
 export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderResult {
   const { marketId, side, role, type } = input;
   const quantity = input.quantity;
@@ -479,6 +735,7 @@ export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderR
 
     let mark = market.mark_price;
     const fills: { price: number; quantity: number }[] = [];
+    let liquidations = 0;
 
     for (const maker of restingOpposite(marketId, side)) {
       const remaining = order.quantity - order.filled;
@@ -510,10 +767,6 @@ export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderR
       }
       if (qty <= 0) continue;
 
-      assertMarkMoveSolvent(marketId, mark, execPrice);
-      markToMarket(marketId, mark, execPrice);
-      mark = execPrice;
-
       if (order.role === "CLOSE") {
         const orderPos = getPosition(userSub, marketId);
         if (!orderPos || orderPos.size === 0 || sign(orderPos.size) === orderDir) break;
@@ -521,10 +774,19 @@ export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderR
       }
       if (qty <= 0) break;
 
+      liquidations += applyMarkMoveAndLiquidations(
+        marketId,
+        mark,
+        execPrice,
+        new Set([maker.user_sub, userSub])
+      );
+      mark = execPrice;
+
       const makerFilled = settleParticipant(maker, qty, execPrice);
       const takerFilled = settleParticipant(order, makerFilled, execPrice);
       const fillQty = Math.min(makerFilled, takerFilled);
       if (fillQty <= 0) continue;
+      liquidations += liquidateBreachedPositions(marketId, mark);
 
       maker.filled += fillQty;
       order.filled += fillQty;
@@ -590,8 +852,51 @@ export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderR
       status,
       avgPrice,
       trades: fills,
-      liquidations: 0,
+      liquidations,
     };
+  })();
+}
+
+export function placeNetOrder(userSub: string, input: Omit<PlaceOrderInput, "role">): PlaceOrderResult {
+  const { marketId, side, quantity } = input;
+
+  if (!Number.isInteger(quantity) || quantity < 1) {
+    throw new ExchangeError("Quantity must be a whole number >= 1.");
+  }
+
+  return db.transaction((): PlaceOrderResult => {
+    ensureHouse();
+    const pos = getPosition(userSub, marketId);
+    const posDir = pos && pos.size !== 0 ? sign(pos.size) : 0;
+    const orderDir = sideDir(side);
+
+    if (posDir === 0 || posDir === orderDir) {
+      return placeOrder(userSub, { ...input, role: "OPEN" });
+    }
+
+    const closeQty = Math.min(quantity, Math.abs(pos!.size));
+    const openQty = quantity - closeQty;
+    const closeResult =
+      closeQty > 0
+        ? placeOrder(userSub, {
+            ...input,
+            role: "CLOSE",
+            quantity: closeQty,
+            leverage: undefined,
+          })
+        : emptyPlaceOrderResult();
+
+    if (openQty <= 0 || closeResult.filled < closeQty) {
+      return closeResult;
+    }
+
+    const openResult = placeOrder(userSub, {
+      ...input,
+      role: "OPEN",
+      quantity: openQty,
+    });
+
+    return combinePlaceOrderResults(closeResult, openResult);
   })();
 }
 
