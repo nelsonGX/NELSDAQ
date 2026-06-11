@@ -340,7 +340,7 @@ export function TradePanel({
           )}
           {role === "OPEN" && liqPreview != null && (
             <Row
-              label="Est. liquidation"
+              label="Maintenance"
               value={`${liqPreview.toLocaleString()} cr`}
               tone="warn"
             />

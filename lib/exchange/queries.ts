@@ -1,19 +1,21 @@
 import "server-only";
 import { db } from "@/lib/db";
+import { ensureLiquidityProvider } from "./engine";
 import { liquidationPrice, RULES, unrealizedPnl, type Dir } from "./rules";
 import type { Market, Order, Trade } from "./types";
 
 export interface MarketSummary extends Market {
-  open_interest: number; // long OI (== short OI)
+  open_interest: number; // user long OI, excluding the internal liquidity provider
   change_24h: number | null; // mark − price 24h ago
 }
 
 export function listMarkets(): MarketSummary[] {
+  ensureLiquidityProvider();
   const dayAgo = Date.now() - 86_400_000;
   return db
     .prepare(
       `SELECT m.*,
-        COALESCE((SELECT SUM(size) FROM positions p WHERE p.market_id = m.id AND p.size > 0), 0) AS open_interest,
+        COALESCE((SELECT SUM(size) FROM positions p WHERE p.market_id = m.id AND p.size > 0 AND p.user_sub <> '__NELSDAQ_HOUSE__'), 0) AS open_interest,
         (m.mark_price - (
            SELECT t.price FROM trades t WHERE t.market_id = m.id AND t.created_at >= ?
            ORDER BY t.id ASC LIMIT 1
@@ -25,9 +27,11 @@ export function listMarkets(): MarketSummary[] {
 }
 
 export function getMarketByTicker(ticker: string): Market | undefined {
-  return db.prepare("SELECT * FROM markets WHERE ticker = ?").get(ticker.toUpperCase()) as
+  const market = db.prepare("SELECT * FROM markets WHERE ticker = ?").get(ticker.toUpperCase()) as
     | Market
     | undefined;
+  if (market) ensureLiquidityProvider(market.id);
+  return market;
 }
 
 export interface BookLevel {
@@ -38,6 +42,7 @@ export interface BookLevel {
 
 /** Aggregated order book: bids high→low, asks low→high. */
 export function getOrderBook(marketId: number): { bids: BookLevel[]; asks: BookLevel[] } {
+  ensureLiquidityProvider(marketId);
   const level = (side: "BUY" | "SELL", dir: "DESC" | "ASC") =>
     db
       .prepare(

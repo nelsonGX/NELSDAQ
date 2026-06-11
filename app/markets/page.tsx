@@ -38,8 +38,9 @@ export default async function MarketsPage() {
         <p>
           Leveraged perps on member-invented tickers. There&apos;s no underlying —
           price is whatever traders push it to, PnL is zero-sum between longs and
-          shorts, and at up to 25× a small move can liquidate you. Trade for fun,
-          with credits you&apos;re fine losing.
+          shorts. A finite internal liquidity provider quotes small starter bids
+          and asks, and the engine rejects fills that would push a position
+          through maintenance. Trade for fun, with credits you&apos;re fine losing.
         </p>
       </div>
 

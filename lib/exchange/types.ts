@@ -70,5 +70,5 @@ export interface PlaceOrderResult {
   status: OrderStatus;
   avgPrice: number | null;
   trades: { price: number; quantity: number }[];
-  liquidations: number; // positions liquidated as a side effect of this order
+  liquidations: number; // reserved for a future liquidation engine; currently always 0
 }

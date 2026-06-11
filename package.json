@@ -6,7 +6,8 @@
     "dev": "next dev --port 3885",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test:exchange": "node tests/run-exchange-tests.mjs"
   },
   "dependencies": {
     "better-sqlite3": "^12.10.0",

@@ -20,6 +20,9 @@ import type {
 export class ExchangeError extends Error {}
 
 const HOUSE_SUB = "__NELSDAQ_HOUSE__";
+const LP_LEVERAGE = 5;
+const LP_ORDER_SIZE = 1;
+const LP_SPREAD = 0.01;
 const now = () => Date.now();
 
 function sign(n: number): Dir {
@@ -46,6 +49,18 @@ function ensureHouse(): void {
 
 function addFund(delta: number): void {
   db.prepare("UPDATE insurance_fund SET balance = MAX(0, balance + ?) WHERE id = 1").run(delta);
+}
+
+function getFund(): number {
+  return (db.prepare("SELECT balance FROM insurance_fund WHERE id = 1").get() as { balance: number })
+    .balance;
+}
+
+function transferFundToLp(amount: number, ref: string): void {
+  const transfer = Math.min(amount, getFund());
+  if (transfer <= 0) return;
+  addFund(-transfer);
+  applyCashDelta(HOUSE_SUB, transfer, "LP_FUNDING", ref, "Liquidity provider bankroll");
 }
 
 function getPosition(sub: string, marketId: number): Position | undefined {
@@ -136,7 +151,9 @@ export function createMarket(input: CreateMarketInput): Market {
          VALUES (?, ?, ?, ?, ?, ?)`
       )
       .run(ticker, name, input.description?.trim() || null, input.creatorSub, input.startPrice, now());
-    return db.prepare("SELECT * FROM markets WHERE id = ?").get(Number(info.lastInsertRowid)) as Market;
+    const market = db.prepare("SELECT * FROM markets WHERE id = ?").get(Number(info.lastInsertRowid)) as Market;
+    refreshLiquidityProvider(market.id, RULES.LISTING_FEE);
+    return market;
   })();
 }
 
@@ -147,6 +164,24 @@ function markToMarket(marketId: number, prevMark: number, newMark: number): void
        SET equity = equity + (CASE WHEN size > 0 THEN 1 ELSE -1 END) * (? - ?) * ABS(size)
      WHERE market_id = ?`
   ).run(newMark, prevMark, marketId);
+}
+
+function assertMarkMoveSolvent(marketId: number, prevMark: number, newMark: number): void {
+  if (newMark === prevMark) return;
+  const positions = db
+    .prepare("SELECT * FROM positions WHERE market_id = ? AND user_sub <> ? AND size <> 0")
+    .all(marketId, HOUSE_SUB) as Position[];
+
+  for (const pos of positions) {
+    const qty = Math.abs(pos.size);
+    const dir = sign(pos.size);
+    const nextEquity = pos.equity + dir * (newMark - prevMark) * qty;
+    if (nextEquity <= maintenanceMargin(qty, newMark)) {
+      throw new ExchangeError(
+        "That price would push an open position past maintenance margin. Choose a price closer to the mark."
+      );
+    }
+  }
 }
 
 function closePositionSlice(pos: Position, qty: number, price: number, reason: string): number {
@@ -165,7 +200,7 @@ function closePositionSlice(pos: Position, qty: number, price: number, reason: s
     equity: newSize === 0 ? 0 : newEquity,
   });
 
-  if (released > 0 && pos.user_sub !== HOUSE_SUB) {
+  if (released > 0) {
     applyCashDelta(pos.user_sub, released, reason, String(pos.market_id), `Closed ${closeQ} @ ${price}`);
   }
   return closeQ;
@@ -203,12 +238,10 @@ function addOpenPosition(
 function applyOpenFill(userSub: string, marketId: number, side: Side, qty: number, price: number, leverage: number): void {
   const margin = initialMargin(qty, price, leverage);
 
-  if (userSub !== HOUSE_SUB) {
-    if (getCash(userSub) < margin) {
-      throw new ExchangeError(`This fill needs ${margin} cr of margin but you only have ${getCash(userSub)}.`);
-    }
-    applyCashDelta(userSub, -margin, "ORDER_HOLD", null, `Margin for ${side} ${qty} @ ${price} (${leverage}x)`);
+  if (getCash(userSub) < margin) {
+    throw new ExchangeError(`This fill needs ${margin} cr of margin but you only have ${getCash(userSub)}.`);
   }
+  applyCashDelta(userSub, -margin, "ORDER_HOLD", null, `Margin for ${side} ${qty} @ ${price} (${leverage}x)`);
 
   addOpenPosition(userSub, marketId, side, qty, price, margin);
 }
@@ -233,39 +266,6 @@ function applyCloseFill(userSub: string, marketId: number, side: Side, qty: numb
   return closePositionSlice(pos, qty, price, "CLOSE_PNL");
 }
 
-function applyHouseFill(marketId: number, side: Side, qty: number, price: number): void {
-  const dir = sideDir(side);
-  const pos = getPosition(HOUSE_SUB, marketId);
-
-  if (!pos || pos.size === 0) {
-    writePosition({
-      user_sub: HOUSE_SUB,
-      market_id: marketId,
-      size: dir * qty,
-      entry: price,
-      equity: initialMargin(qty, price, 1),
-    });
-    return;
-  }
-
-  if (sign(pos.size) !== dir) {
-    const closeQ = Math.min(qty, Math.abs(pos.size));
-    closePositionSlice(pos, closeQ, price, "HOUSE_CLOSE");
-    const left = qty - closeQ;
-    if (left > 0) applyHouseFill(marketId, side, left, price);
-    return;
-  }
-
-  const oldQty = Math.abs(pos.size);
-  const newQty = oldQty + qty;
-  writePosition({
-    ...pos,
-    size: pos.size + dir * qty,
-    entry: Math.round((oldQty * pos.entry + qty * price) / newQty),
-    equity: pos.equity + initialMargin(qty, price, 1),
-  });
-}
-
 function settleParticipant(order: Order, qty: number, price: number): number {
   if (order.role === "OPEN") {
     return order.reserved > 0
@@ -273,42 +273,6 @@ function settleParticipant(order: Order, qty: number, price: number): number {
       : (applyOpenFill(order.user_sub, order.market_id, order.side, qty, price, order.leverage), qty);
   }
   return applyCloseFill(order.user_sub, order.market_id, order.side, qty, price);
-}
-
-function liquidatePosition(pos: Position, mark: number): void {
-  const qty = Math.abs(pos.size);
-  const equity = pos.equity;
-  writePosition({ ...pos, size: 0, entry: 0, equity: 0 });
-
-  if (pos.user_sub !== HOUSE_SUB) {
-    db.prepare(
-      `INSERT INTO ledger (user_sub, type, amount, balance_after, ref, note, created_at)
-       VALUES (?, 'LIQUIDATION', 0, ?, ?, ?, ?)`
-    ).run(pos.user_sub, getCash(pos.user_sub), String(pos.market_id), `Liquidated ${qty} @ mark ${mark}`, now());
-  }
-
-  if (equity > 0) addFund(equity);
-  if (pos.user_sub !== HOUSE_SUB) {
-    applyHouseFill(pos.market_id, pos.size > 0 ? "BUY" : "SELL", qty, mark);
-  }
-}
-
-function liquidationPass(marketId: number, mark: number): number {
-  let count = 0;
-  for (;;) {
-    const victim = (db
-      .prepare(
-        `SELECT * FROM positions
-         WHERE market_id = ? AND size <> 0
-         ORDER BY CASE WHEN user_sub = ? THEN 1 ELSE 0 END, equity ASC`
-      )
-      .all(marketId, HOUSE_SUB) as Position[]).find(
-      (p) => p.equity <= maintenanceMargin(Math.abs(p.size), mark)
-    );
-    if (!victim) return count;
-    liquidatePosition(victim, mark);
-    count++;
-  }
 }
 
 function cleanInvalidCloseOrders(marketId: number): void {
@@ -342,23 +306,23 @@ function restingOpposite(marketId: number, incomingSide: Side): Order[] {
     .all(marketId, side) as Order[];
 }
 
-function marketOrderPrice(mark: number, side: Side): number {
-  const band = bandRange(mark);
-  const move = Math.max(1, Math.round(mark * 0.01));
-  return side === "BUY" ? Math.min(band.hi, mark + move) : Math.max(band.lo, mark - move);
+function bestUserPrice(marketId: number, side: Side): number | null {
+  const order = side === "BUY" ? "price DESC" : "price ASC";
+  const row = db
+    .prepare(
+      `SELECT price FROM orders
+       WHERE market_id = ? AND side = ? AND status = 'OPEN' AND user_sub <> ? AND price IS NOT NULL
+       ORDER BY ${order} LIMIT 1`
+    )
+    .get(marketId, side, HOUSE_SUB) as { price: number } | undefined;
+  return row?.price ?? null;
 }
 
-function syntheticPrice(mark: number, side: Side, type: "LIMIT" | "MARKET", limit: number | null): number | null {
-  const target =
-    type === "MARKET"
-      ? marketOrderPrice(mark, side)
-      : limit != null && ((side === "BUY" && limit >= mark) || (side === "SELL" && limit <= mark))
-        ? mark
-        : null;
-  if (target == null) return null;
-  const { lo, hi } = bandRange(mark);
-  if (target < lo || target > hi) return null;
-  return target;
+function crossesRestingOrder(side: Side, type: "LIMIT" | "MARKET", limit: number | null, maker: Order): boolean {
+  if (maker.price == null) return false;
+  if (type === "MARKET") return true;
+  if (limit == null) return false;
+  return side === "BUY" ? maker.price <= limit : maker.price >= limit;
 }
 
 function reserveLimitMargin(userSub: string, market: Market, side: Side, qty: number, price: number, leverage: number): number {
@@ -368,6 +332,93 @@ function reserveLimitMargin(userSub: string, market: Market, side: Side, qty: nu
   }
   applyCashDelta(userSub, -reserved, "ORDER_HOLD", null, `Reserved margin for ${side} ${qty} ${market.ticker} @ ${leverage}x`);
   return reserved;
+}
+
+function cancelLiquidityProviderOrders(marketId: number): void {
+  const orders = db
+    .prepare("SELECT * FROM orders WHERE market_id = ? AND user_sub = ? AND status = 'OPEN'")
+    .all(marketId, HOUSE_SUB) as Order[];
+
+  for (const order of orders) {
+    if (order.reserved > 0) {
+      applyCashDelta(HOUSE_SUB, order.reserved, "ORDER_REFUND", null, `LP quote refresh #${order.id}`);
+    }
+    db.prepare("UPDATE orders SET status = 'CANCELLED', reserved = 0 WHERE id = ?").run(order.id);
+  }
+}
+
+function lpQuoteRole(marketId: number, side: Side): { role: "OPEN" | "CLOSE"; maxQty: number } {
+  const pos = getPosition(HOUSE_SUB, marketId);
+  if (pos && pos.size !== 0 && sign(pos.size) !== sideDir(side)) {
+    return { role: "CLOSE", maxQty: Math.abs(pos.size) };
+  }
+  return { role: "OPEN", maxQty: Number.MAX_SAFE_INTEGER };
+}
+
+function insertLiquidityProviderQuote(market: Market, side: Side, price: number): void {
+  const { role, maxQty } = lpQuoteRole(market.id, side);
+  const quantity = Math.min(LP_ORDER_SIZE, maxQty);
+  if (quantity <= 0) return;
+
+  let reserved = 0;
+  if (role === "OPEN") {
+    const margin = initialMargin(quantity, price, LP_LEVERAGE);
+    if (getCash(HOUSE_SUB) < margin) return;
+    reserved = reserveLimitMargin(HOUSE_SUB, market, side, quantity, price, LP_LEVERAGE);
+  }
+
+  db.prepare(
+    `INSERT INTO orders (market_id, user_sub, side, role, type, price, leverage, quantity, filled, status, reserved, created_at)
+     VALUES (?, ?, ?, ?, 'LIMIT', ?, ?, ?, 0, 'OPEN', ?, ?)`
+  ).run(market.id, HOUSE_SUB, side, role, price, LP_LEVERAGE, quantity, reserved, now());
+}
+
+function refreshLiquidityProvider(marketId: number, funding = 0): void {
+  ensureHouse();
+  const fundingRef = `LP:${marketId}`;
+  const alreadyFunded = db
+    .prepare("SELECT 1 FROM ledger WHERE user_sub = ? AND type = 'LP_FUNDING' AND ref = ? LIMIT 1")
+    .get(HOUSE_SUB, fundingRef);
+  if (funding > 0 && !alreadyFunded) transferFundToLp(funding, fundingRef);
+
+  const market = db.prepare("SELECT * FROM markets WHERE id = ?").get(marketId) as Market | undefined;
+  if (!market) return;
+
+  cancelLiquidityProviderOrders(marketId);
+
+  const { lo, hi } = bandRange(market.mark_price);
+  const bestBid = bestUserPrice(marketId, "BUY");
+  const bestAsk = bestUserPrice(marketId, "SELL");
+  let bid = Math.max(lo, Math.floor(market.mark_price * (1 - LP_SPREAD)));
+  let ask = Math.min(hi, Math.ceil(market.mark_price * (1 + LP_SPREAD)));
+
+  if (bestAsk != null) bid = Math.min(bid, bestAsk - 1);
+  if (bestBid != null) ask = Math.max(ask, bestBid + 1);
+
+  if (bid >= RULES.MIN_PRICE && bid >= lo && bid <= hi) {
+    insertLiquidityProviderQuote(market, "BUY", bid);
+  }
+  if (ask >= RULES.MIN_PRICE && ask >= lo && ask <= hi) {
+    insertLiquidityProviderQuote(market, "SELL", ask);
+  }
+}
+
+export function ensureLiquidityProvider(marketId?: number): void {
+  db.transaction(() => {
+    ensureHouse();
+    const markets =
+      marketId == null
+        ? (db.prepare("SELECT * FROM markets ORDER BY id").all() as Market[])
+        : (db.prepare("SELECT * FROM markets WHERE id = ?").all(marketId) as Market[]);
+
+    for (const market of markets) {
+      const quote = db
+        .prepare("SELECT 1 FROM orders WHERE market_id = ? AND user_sub = ? AND status = 'OPEN' LIMIT 1")
+        .get(market.id, HOUSE_SUB);
+      if (quote) continue;
+      refreshLiquidityProvider(market.id, RULES.LISTING_FEE);
+    }
+  })();
 }
 
 export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderResult {
@@ -427,13 +478,12 @@ export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderR
     const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(Number(orderInfo.lastInsertRowid)) as Order;
 
     let mark = market.mark_price;
-    let liquidations = 0;
     const fills: { price: number; quantity: number }[] = [];
 
     for (const maker of restingOpposite(marketId, side)) {
       const remaining = order.quantity - order.filled;
       if (remaining <= 0) break;
-      if (maker.id === order.id || maker.user_sub === userSub) continue;
+      if (maker.id === order.id) continue;
 
       const execPrice = maker.price;
       if (execPrice == null) continue;
@@ -442,6 +492,10 @@ export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderR
       if (type === "LIMIT" && price != null) {
         if (side === "BUY" && execPrice > price) break;
         if (side === "SELL" && execPrice < price) break;
+      }
+      if (!crossesRestingOrder(side, type, price, maker)) break;
+      if (maker.user_sub === userSub) {
+        throw new ExchangeError("This order would trade against your own resting order. Cancel it first.");
       }
 
       const makerRemaining = maker.quantity - maker.filled;
@@ -456,9 +510,9 @@ export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderR
       }
       if (qty <= 0) continue;
 
+      assertMarkMoveSolvent(marketId, mark, execPrice);
       markToMarket(marketId, mark, execPrice);
       mark = execPrice;
-      liquidations += liquidationPass(marketId, mark);
 
       if (order.role === "CLOSE") {
         const orderPos = getPosition(userSub, marketId);
@@ -479,12 +533,12 @@ export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderR
         applyCashDelta(maker.user_sub, maker.reserved, "ORDER_REFUND", null, `Unused margin for order #${maker.id}`);
         maker.reserved = 0;
       }
-      db.prepare("UPDATE orders SET filled = ?, status = ? WHERE id = ?").run(
+      db.prepare("UPDATE orders SET filled = ?, status = ?, reserved = ? WHERE id = ?").run(
         maker.filled,
         makerStatus,
+        maker.reserved,
         maker.id
       );
-      db.prepare("UPDATE orders SET reserved = ? WHERE id = ?").run(maker.reserved, maker.id);
       db.prepare(
         `INSERT INTO trades (market_id, price, quantity, buyer_sub, seller_sub, buy_order_id, sell_order_id, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
@@ -499,41 +553,6 @@ export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderR
         now()
       );
       fills.push({ price: execPrice, quantity: fillQty });
-    }
-
-    const remainingAfterBook = order.quantity - order.filled;
-    const synthPrice = syntheticPrice(mark, side, type, price);
-    if (remainingAfterBook > 0 && synthPrice != null) {
-      markToMarket(marketId, mark, synthPrice);
-      mark = synthPrice;
-      liquidations += liquidationPass(marketId, mark);
-
-      let fillQty = remainingAfterBook;
-      if (role === "CLOSE") {
-        fillQty = applyCloseFill(userSub, marketId, side, fillQty, synthPrice);
-        applyHouseFill(marketId, opposite(side), fillQty, synthPrice);
-      } else {
-        applyOpenFill(userSub, marketId, side, fillQty, synthPrice, leverage);
-        applyHouseFill(marketId, opposite(side), fillQty, synthPrice);
-      }
-
-      if (fillQty > 0) {
-        order.filled += fillQty;
-        db.prepare(
-          `INSERT INTO trades (market_id, price, quantity, buyer_sub, seller_sub, buy_order_id, sell_order_id, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          marketId,
-          synthPrice,
-          fillQty,
-          side === "BUY" ? userSub : HOUSE_SUB,
-          side === "BUY" ? HOUSE_SUB : userSub,
-          side === "BUY" ? order.id : 0,
-          side === "BUY" ? 0 : order.id,
-          now()
-        );
-        fills.push({ price: synthPrice, quantity: fillQty });
-      }
     }
 
     let reserved = 0;
@@ -558,6 +577,7 @@ export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderR
     );
     db.prepare("UPDATE markets SET mark_price = ? WHERE id = ?").run(mark, marketId);
     cleanInvalidCloseOrders(marketId);
+    refreshLiquidityProvider(marketId);
 
     const filledQty = order.filled;
     const avgPrice =
@@ -570,7 +590,7 @@ export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderR
       status,
       avgPrice,
       trades: fills,
-      liquidations,
+      liquidations: 0,
     };
   })();
 }
@@ -585,6 +605,7 @@ export function cancelOrder(userSub: string, orderId: number): void {
       applyCashDelta(userSub, order.reserved, "ORDER_REFUND", null, `Cancelled order #${order.id}`);
     }
     db.prepare("UPDATE orders SET status = 'CANCELLED', reserved = 0 WHERE id = ?").run(orderId);
+    refreshLiquidityProvider(order.market_id);
   })();
 }
 

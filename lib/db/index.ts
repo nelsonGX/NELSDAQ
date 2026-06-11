@@ -5,7 +5,7 @@ import path from "node:path";
 // All monetary amounts are integer credits where 1 credit = 1 TWD (matching the
 // Friend Group Auth credit system). Prices are integer credits per share.
 
-const DB_PATH = path.join(process.cwd(), "data", "nelsdaq.db");
+const DB_PATH = process.env.NELSDAQ_DB_PATH ?? path.join(process.cwd(), "data", "nelsdaq.db");
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
@@ -31,6 +31,18 @@ CREATE TABLE IF NOT EXISTS balances (
   user_sub TEXT PRIMARY KEY REFERENCES users(sub),
   cash     INTEGER NOT NULL DEFAULT 0
 );
+CREATE TRIGGER IF NOT EXISTS trg_balances_cash_nonnegative_insert
+BEFORE INSERT ON balances
+WHEN NEW.cash < 0
+BEGIN
+  SELECT RAISE(ABORT, 'balances.cash must be non-negative');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_balances_cash_nonnegative_update
+BEFORE UPDATE OF cash ON balances
+WHEN NEW.cash < 0
+BEGIN
+  SELECT RAISE(ABORT, 'balances.cash must be non-negative');
+END;
 
 -- A perp market is just a ticker + a mark price. Nothing is minted to the creator.
 CREATE TABLE IF NOT EXISTS markets (
@@ -55,6 +67,18 @@ CREATE TABLE IF NOT EXISTS positions (
   PRIMARY KEY (user_sub, market_id)
 );
 CREATE INDEX IF NOT EXISTS idx_positions_market ON positions(market_id);
+CREATE TRIGGER IF NOT EXISTS trg_positions_valid_insert
+BEFORE INSERT ON positions
+WHEN NEW.size = 0 OR NEW.entry < 1 OR NEW.equity <= 0
+BEGIN
+  SELECT RAISE(ABORT, 'positions must have nonzero size, positive entry, and positive equity');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_positions_valid_update
+BEFORE UPDATE OF size, entry, equity ON positions
+WHEN NEW.size = 0 OR NEW.entry < 1 OR NEW.equity <= 0
+BEGIN
+  SELECT RAISE(ABORT, 'positions must have nonzero size, positive entry, and positive equity');
+END;
 
 -- Single-row internal account that absorbs forfeited liquidation margin and covers
 -- any bad-debt gaps. Kept ≥ 0 (residual gaps are socialised as a haircut instead).
@@ -63,6 +87,18 @@ CREATE TABLE IF NOT EXISTS insurance_fund (
   balance INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO insurance_fund (id, balance) VALUES (1, 0);
+CREATE TRIGGER IF NOT EXISTS trg_insurance_fund_nonnegative_insert
+BEFORE INSERT ON insurance_fund
+WHEN NEW.balance < 0
+BEGIN
+  SELECT RAISE(ABORT, 'insurance_fund.balance must be non-negative');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_insurance_fund_nonnegative_update
+BEFORE UPDATE OF balance ON insurance_fund
+WHEN NEW.balance < 0
+BEGIN
+  SELECT RAISE(ABORT, 'insurance_fund.balance must be non-negative');
+END;
 
 -- role OPEN posts margin (reserved); CLOSE is reduce-only. Resting orders are LIMIT.
 CREATE TABLE IF NOT EXISTS orders (
@@ -80,6 +116,34 @@ CREATE TABLE IF NOT EXISTS orders (
   reserved    INTEGER NOT NULL DEFAULT 0,
   created_at  INTEGER NOT NULL
 );
+CREATE TRIGGER IF NOT EXISTS trg_orders_valid_insert
+BEFORE INSERT ON orders
+WHEN NEW.quantity <= 0
+  OR NEW.filled < 0
+  OR NEW.filled > NEW.quantity
+  OR NEW.reserved < 0
+  OR NEW.leverage < 1
+  OR (NEW.type = 'LIMIT' AND (NEW.price IS NULL OR NEW.price < 1))
+  OR (NEW.type = 'MARKET' AND NEW.price IS NOT NULL)
+  OR (NEW.status = 'OPEN' AND NEW.filled >= NEW.quantity)
+  OR (NEW.status <> 'OPEN' AND NEW.reserved <> 0)
+BEGIN
+  SELECT RAISE(ABORT, 'invalid order state');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_orders_valid_update
+BEFORE UPDATE OF type, price, leverage, quantity, filled, status, reserved ON orders
+WHEN NEW.quantity <= 0
+  OR NEW.filled < 0
+  OR NEW.filled > NEW.quantity
+  OR NEW.reserved < 0
+  OR NEW.leverage < 1
+  OR (NEW.type = 'LIMIT' AND (NEW.price IS NULL OR NEW.price < 1))
+  OR (NEW.type = 'MARKET' AND NEW.price IS NOT NULL)
+  OR (NEW.status = 'OPEN' AND NEW.filled >= NEW.quantity)
+  OR (NEW.status <> 'OPEN' AND NEW.reserved <> 0)
+BEGIN
+  SELECT RAISE(ABORT, 'invalid order state');
+END;
 -- Matching scans resting orders by market, side and price; id gives time priority.
 CREATE INDEX IF NOT EXISTS idx_orders_book
   ON orders(market_id, side, status, price, id);
@@ -96,6 +160,15 @@ CREATE TABLE IF NOT EXISTS trades (
   sell_order_id INTEGER NOT NULL,
   created_at    INTEGER NOT NULL
 );
+CREATE TRIGGER IF NOT EXISTS trg_trades_valid_insert
+BEFORE INSERT ON trades
+WHEN NEW.price < 1
+  OR NEW.quantity <= 0
+  OR NEW.buyer_sub = NEW.seller_sub
+  OR NEW.buy_order_id = NEW.sell_order_id
+BEGIN
+  SELECT RAISE(ABORT, 'invalid trade state');
+END;
 CREATE INDEX IF NOT EXISTS idx_trades_market ON trades(market_id, id);
 
 -- Append-only audit trail of every cash movement. amount is signed (credit +, debit -).
@@ -110,6 +183,9 @@ CREATE TABLE IF NOT EXISTS ledger (
   created_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_user ON ledger(user_sub, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_unique_lp_funding
+  ON ledger(user_sub, type, ref)
+  WHERE type = 'LP_FUNDING' AND ref IS NOT NULL;
 
 -- Top-ups and cash-outs. intent_id is the provider pay-intent id (top-up) or our
 -- generated payout ref (cash-out). credited guards against double-applying value.

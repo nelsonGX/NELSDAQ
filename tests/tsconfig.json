@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "outDir": "../.tmp-tests/exchange",
+    "rootDir": "..",
+    "paths": {
+      "@/*": ["../*"]
+    },
+    "types": ["node"]
+  },
+  "include": [
+    "../lib/db/**/*.ts",
+    "../lib/exchange/**/*.ts",
+    "../lib/ledger.ts",
+    "./exchange-engine.test.ts"
+  ]
+}

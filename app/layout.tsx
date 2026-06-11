@@ -87,7 +87,7 @@ export default async function RootLayout({
         <footer className="border-t border-line">
           <div className="mx-auto w-full max-w-6xl px-4 py-5 text-center text-xs text-faint">
             NELSDAQ · leveraged perps on member markets · 1 credit = 1 TWD ·
-            zero-sum &amp; liquidatable — trade with money you can afford to lose
+            zero-sum &amp; maintenance-guarded — trade with money you can afford to lose
           </div>
         </footer>
       </body>
