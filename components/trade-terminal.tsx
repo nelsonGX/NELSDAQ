@@ -9,6 +9,7 @@ import {
   liquidationPrice,
   type Dir,
 } from "@/lib/exchange/rules";
+import { timeAgo } from "@/lib/format";
 
 const initial: ActionState = {};
 
@@ -21,6 +22,13 @@ export interface PanelPosition {
   equity: number;
   leverage: number;
   liq_price: number | null;
+}
+
+export interface TerminalTrade {
+  id: number;
+  price: number;
+  quantity: number;
+  created_at: number;
 }
 
 /** Walk the book (best price first) to estimate a market order's fill. */
@@ -47,7 +55,7 @@ const num = (s: string) => {
   return Number.isFinite(n) && n > 0 ? n : 0;
 };
 
-export function TradePanel({
+export function TradeTerminal({
   marketId,
   ticker,
   markPrice,
@@ -55,6 +63,7 @@ export function TradePanel({
   position,
   bids,
   asks,
+  trades,
 }: {
   marketId: number;
   ticker: string;
@@ -63,6 +72,7 @@ export function TradePanel({
   position: PanelPosition | null;
   bids: Level[];
   asks: Level[];
+  trades: TerminalTrade[];
 }) {
   const [state, action, pending] = useActionState(placeOrderAction, initial);
   const [side, setSide] = useState<"BUY" | "SELL">("BUY");
@@ -107,8 +117,7 @@ export function TradePanel({
   const limitOutOfBand =
     type === "LIMIT" && priceN > 0 && (priceN < band.lo || priceN > band.hi);
   const overCash = margin > cash;
-  const marketThin =
-    type === "MARKET" && qtyN > 0 && !quote.complete;
+  const marketThin = type === "MARKET" && qtyN > 0 && !quote.complete;
 
   const blocked =
     pending ||
@@ -118,8 +127,7 @@ export function TradePanel({
     limitOutOfBand;
 
   const setSizePct = (pct: number) => {
-    const base = maxQty;
-    setQty(String(Math.max(0, Math.floor(base * pct))));
+    setQty(String(Math.max(0, Math.floor(maxQty * pct))));
   };
 
   const pickPrice = (p: number) => {
@@ -128,51 +136,28 @@ export function TradePanel({
   };
 
   return (
-    <div className="grid gap-5 lg:grid-cols-2">
-      {/* ── Order book ── */}
-      <div className="card p-4">
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="eyebrow">Order book</h2>
-          <span className="text-[10px] text-faint">click a price to set limit</span>
-        </div>
-        <BookSide
-          levels={asks}
-          tone="down"
-          reverse
-          highlight={type === "LIMIT" ? priceN : null}
-          onPick={pickPrice}
-        />
-        <div className="my-2 flex items-center justify-between border-y border-line py-1.5 text-sm">
-          <span className="tnum font-semibold">{markPrice.toLocaleString()}</span>
-          <span className="text-xs text-faint">mark</span>
-        </div>
-        <BookSide
-          levels={bids}
-          tone="up"
+    <div className="grid gap-3 lg:grid-cols-5">
+      {/* ── Book / trades widget ── */}
+      <div className="lg:col-span-2">
+        <BookTradesWidget
+          bids={bids}
+          asks={asks}
+          markPrice={markPrice}
+          trades={trades}
           highlight={type === "LIMIT" ? priceN : null}
           onPick={pickPrice}
         />
       </div>
 
       {/* ── Ticket ── */}
-      <form action={action} className="card flex flex-col gap-4 p-4">
+      <form action={action} className="card flex flex-col gap-3.5 p-3.5 lg:col-span-3">
         <input type="hidden" name="marketId" value={marketId} />
         <input type="hidden" name="ticker" value={ticker} />
         <input type="hidden" name="side" value={side} />
         <input type="hidden" name="type" value={type} />
         <input type="hidden" name="leverage" value={leverage} />
 
-        {position ? (
-          <div className="rounded-lg bg-white/[0.04] px-3 py-2.5 text-sm">
-            <div className="flex items-center justify-between">
-              <span className={position.dir === 1 ? "text-up" : "text-down"}>
-                {position.dir === 1 ? "LONG" : "SHORT"} {position.size.toLocaleString()}
-              </span>
-              <span className="tnum text-faint">entry {position.entry.toLocaleString()}</span>
-            </div>
-          </div>
-        ) : null}
-
+        {/* Long / Short selector */}
         <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
@@ -190,35 +175,18 @@ export function TradePanel({
           </button>
         </div>
 
-        <div>
-          <div className="flex items-center justify-between text-sm">
-            <span className="text-muted">Leverage</span>
-            <span className="tnum font-semibold">{leverage}×</span>
+        {position ? (
+          <div className="flex items-center justify-between rounded-lg bg-white/[0.04] px-3 py-2 text-sm">
+            <span className={position.dir === 1 ? "text-up" : "text-down"}>
+              {position.dir === 1 ? "LONG" : "SHORT"} {position.size.toLocaleString()}
+            </span>
+            <span className="tnum text-faint">
+              entry {position.entry.toLocaleString()}
+            </span>
           </div>
-          <input
-            type="range"
-            min={1}
-            max={RULES.MAX_LEVERAGE}
-            step={1}
-            value={leverage}
-            onChange={(e) => setLeverage(Number(e.target.value))}
-            className="mt-2 w-full"
-          />
-          <div className="mt-1.5 flex gap-1.5">
-            {[1, 5, 10, 25].map((l) => (
-              <button
-                key={l}
-                type="button"
-                onClick={() => setLeverage(l)}
-                data-active={leverage === l}
-                className="seg-item flex-1 text-center text-xs"
-              >
-                {l}×
-              </button>
-            ))}
-          </div>
-        </div>
+        ) : null}
 
+        {/* Order type */}
         <div className="seg w-full">
           {(["LIMIT", "MARKET"] as const).map((t) => (
             <button
@@ -235,7 +203,7 @@ export function TradePanel({
 
         {type === "LIMIT" ? (
           <label className="block">
-            <span className="field-label">Limit price</span>
+            <span className="field-label">Price</span>
             <input
               name="price"
               type="number"
@@ -249,16 +217,15 @@ export function TradePanel({
             <span
               className={`mt-1 block text-xs ${limitOutOfBand ? "text-down" : "text-faint"}`}
             >
-              Allowed this trade: {band.lo.toLocaleString()}–{band.hi.toLocaleString()}{" "}
-              (±{RULES.PRICE_BAND * 100}% of mark)
+              Allowed: {band.lo.toLocaleString()}–{band.hi.toLocaleString()} (±
+              {RULES.PRICE_BAND * 100}% of mark)
             </span>
           </label>
         ) : (
-          <div className="rounded-lg bg-black/20 px-3 py-2 text-xs text-faint">
-            Fills immediately against resting orders at the best available price.
-          </div>
+          <input type="hidden" name="price" value="" />
         )}
 
+        {/* Size */}
         <label className="block">
           <div className="flex items-center justify-between">
             <span className="field-label mb-0">Size (contracts)</span>
@@ -292,7 +259,37 @@ export function TradePanel({
           </div>
         </label>
 
-        {/* ── Live summary ── */}
+        {/* Leverage */}
+        <div>
+          <div className="flex items-center justify-between text-sm">
+            <span className="text-muted">Leverage</span>
+            <span className="tnum font-semibold">{leverage}×</span>
+          </div>
+          <input
+            type="range"
+            min={1}
+            max={RULES.MAX_LEVERAGE}
+            step={1}
+            value={leverage}
+            onChange={(e) => setLeverage(Number(e.target.value))}
+            className="mt-2 w-full"
+          />
+          <div className="mt-1.5 flex gap-1.5">
+            {[1, 5, 10, 25].map((l) => (
+              <button
+                key={l}
+                type="button"
+                onClick={() => setLeverage(l)}
+                data-active={leverage === l}
+                className="seg-item flex-1 text-center text-xs"
+              >
+                {l}×
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Live summary */}
         <dl className="space-y-1.5 rounded-lg bg-black/20 px-3 py-2.5 text-xs">
           <Row label="Order value" value={`${notional.toLocaleString()} cr`} />
           {closingQty > 0 && (
@@ -324,7 +321,6 @@ export function TradePanel({
           <Row label="Cash available" value={`${cash.toLocaleString()} cr`} />
         </dl>
 
-        {/* ── Warnings ── */}
         {overCash && (
           <Warn>Not enough cash for this margin. Lower size or raise leverage.</Warn>
         )}
@@ -351,6 +347,117 @@ export function TradePanel({
   );
 }
 
+/** Tabbed Order Book / Recent Trades, the way Bybit groups them. */
+function BookTradesWidget({
+  bids,
+  asks,
+  markPrice,
+  trades,
+  highlight,
+  onPick,
+}: {
+  bids: Level[];
+  asks: Level[];
+  markPrice: number;
+  trades: TerminalTrade[];
+  highlight: number | null;
+  onPick: (p: number) => void;
+}) {
+  const [tab, setTab] = useState<"book" | "trades">("book");
+
+  return (
+    <div className="card flex h-full flex-col p-0">
+      <div className="flex items-center gap-4 border-b border-line px-3 py-2 text-sm">
+        {(["book", "trades"] as const).map((t) => (
+          <button
+            key={t}
+            type="button"
+            onClick={() => setTab(t)}
+            data-active={tab === t}
+            className="font-semibold text-faint transition-colors hover:text-text data-[active=true]:text-text"
+          >
+            {t === "book" ? "Order Book" : "Trades"}
+          </button>
+        ))}
+      </div>
+
+      <div className="p-2.5">
+        {tab === "book" ? (
+          <>
+            <div className="flex justify-between px-1.5 pb-1 text-[10px] uppercase tracking-wide text-faint">
+              <span>Price</span>
+              <span>Size</span>
+            </div>
+            <BookSide
+              levels={asks}
+              tone="down"
+              reverse
+              highlight={highlight}
+              onPick={onPick}
+            />
+            <div className="my-1.5 flex items-center justify-between border-y border-line px-1.5 py-1.5 text-sm">
+              <span className="tnum font-semibold">{markPrice.toLocaleString()}</span>
+              <span className="text-[10px] uppercase tracking-wide text-faint">mark</span>
+            </div>
+            <BookSide
+              levels={bids}
+              tone="up"
+              highlight={highlight}
+              onPick={onPick}
+            />
+          </>
+        ) : (
+          <RecentTrades trades={trades} onPick={onPick} />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function RecentTrades({
+  trades,
+  onPick,
+}: {
+  trades: TerminalTrade[];
+  onPick: (p: number) => void;
+}) {
+  if (trades.length === 0) {
+    return <p className="px-1.5 py-3 text-xs text-faint">No trades yet.</p>;
+  }
+  // Color by the tick rule: greener if the print is higher than the previous one.
+  // `trades` arrive newest-first; compare each to the trade that came before it.
+  return (
+    <>
+      <div className="flex justify-between px-1.5 pb-1 text-[10px] uppercase tracking-wide text-faint">
+        <span>Price</span>
+        <span>Size</span>
+        <span>Time</span>
+      </div>
+      <ul className="space-y-0.5 text-sm">
+        {trades.map((t, i) => {
+          const prev = trades[i + 1];
+          const up = prev ? t.price >= prev.price : true;
+          return (
+            <li key={t.id}>
+              <button
+                type="button"
+                onClick={() => onPick(t.price)}
+                className="flex w-full items-center justify-between rounded px-1.5 py-0.5 text-left transition-colors hover:bg-white/[0.05]"
+              >
+                <span className={`tnum ${up ? "text-up" : "text-down"}`}>
+                  {t.price.toLocaleString()}
+                </span>
+                <span className="tnum text-muted">{t.quantity.toLocaleString()}</span>
+                <span className="text-faint">{timeAgo(t.created_at)}</span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </>
+  );
+}
+
 function BookSide({
   levels,
   tone,
@@ -368,7 +475,7 @@ function BookSide({
   const color = tone === "down" ? "text-down" : "text-up";
   const max = Math.max(1, ...levels.map((l) => l.quantity));
   if (rows.length === 0) {
-    return <p className="px-1 py-2 text-xs text-faint">— no orders —</p>;
+    return <p className="px-1.5 py-2 text-xs text-faint">— no orders —</p>;
   }
   return (
     <ul className="space-y-0.5 text-sm">

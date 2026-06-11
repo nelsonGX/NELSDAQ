@@ -19,6 +19,7 @@
   --up: #2ebd85;          /* long / positive */
   --down: #f6465d;        /* short / negative */
   --warn: #f0b429;
+  --gold: #f7a600;        /* bybit-style accent — markets tabs, favorites */
 }
 
 @theme inline {
@@ -36,6 +37,7 @@
   --color-up: var(--up);
   --color-down: var(--down);
   --color-warn: var(--warn);
+  --color-gold: var(--gold);
 
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);

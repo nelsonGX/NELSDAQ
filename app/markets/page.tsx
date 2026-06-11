@@ -19,8 +19,11 @@ export default async function MarketsPage() {
 
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <p className="eyebrow">Trade</p>
-          <h1 className="mt-1 text-2xl font-bold tracking-tight">Markets</h1>
+          <h1 className="text-2xl font-bold tracking-tight">Markets</h1>
+          <p className="mt-1 text-sm text-muted">
+            Leveraged perps on member-invented tickers · {markets.length}{" "}
+            {markets.length === 1 ? "market" : "markets"}
+          </p>
         </div>
         <div className="flex items-center gap-4">
           <div className="hidden text-right sm:block">
@@ -33,14 +36,12 @@ export default async function MarketsPage() {
         </div>
       </header>
 
-      <div className="flex items-start gap-3 rounded-xl border border-warn/25 bg-warn/[0.07] px-4 py-3 text-xs text-warn/90">
-        <span aria-hidden className="mt-0.5 text-sm">⚠</span>
+      <div className="flex items-start gap-2.5 rounded-lg border border-warn/20 bg-warn/[0.06] px-3.5 py-2.5 text-xs text-warn/90">
+        <span aria-hidden className="mt-px text-sm">⚠</span>
         <p>
-          Leveraged perps on member-invented tickers. There&apos;s no underlying —
-          price is whatever traders push it to, PnL is zero-sum between longs and
-          shorts. A finite internal liquidity provider quotes small starter bids
-          and asks, and the engine rejects fills that would push a position
-          through maintenance. Trade for fun, with credits you&apos;re fine losing.
+          There&apos;s no underlying — price is whatever traders push it to, and
+          PnL is zero-sum between longs and shorts. Trade for fun, with credits
+          you&apos;re fine losing.
         </p>
       </div>
 

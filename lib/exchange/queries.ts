@@ -145,6 +145,41 @@ export function getUserOpenOrders(userSub: string, marketId?: number): OpenOrder
   return db.prepare(`${base} ORDER BY o.id DESC`).all(userSub) as OpenOrderView[];
 }
 
+export interface MarketStats {
+  open_24h: number | null; // first trade price in the trailing 24h
+  high_24h: number | null;
+  low_24h: number | null;
+  volume_24h: number; // contracts traded in the trailing 24h
+  change_24h: number | null; // mark − open_24h
+  open_interest: number; // user long OI, excluding the internal liquidity provider
+}
+
+/** Trailing-24h ticker stats for a single market's header. */
+export function getMarketStats(marketId: number, markPrice: number): MarketStats {
+  const dayAgo = Date.now() - 86_400_000;
+  const row = db
+    .prepare(
+      `SELECT
+         (SELECT t.price FROM trades t WHERE t.market_id = ? AND t.created_at >= ? ORDER BY t.id ASC LIMIT 1) AS open_24h,
+         (SELECT MAX(t.price) FROM trades t WHERE t.market_id = ? AND t.created_at >= ?) AS high_24h,
+         (SELECT MIN(t.price) FROM trades t WHERE t.market_id = ? AND t.created_at >= ?) AS low_24h,
+         COALESCE((SELECT SUM(t.quantity) FROM trades t WHERE t.market_id = ? AND t.created_at >= ?), 0) AS volume_24h,
+         COALESCE((SELECT SUM(p.size) FROM positions p WHERE p.market_id = ? AND p.size > 0 AND p.user_sub <> '__NELSDAQ_HOUSE__'), 0) AS open_interest`
+    )
+    .get(
+      marketId, dayAgo,
+      marketId, dayAgo,
+      marketId, dayAgo,
+      marketId, dayAgo,
+      marketId
+    ) as Omit<MarketStats, "change_24h">;
+
+  return {
+    ...row,
+    change_24h: row.open_24h != null ? markPrice - row.open_24h : null,
+  };
+}
+
 export function getCashBalance(userSub: string): number {
   const row = db.prepare("SELECT cash FROM balances WHERE user_sub = ?").get(userSub) as
     | { cash: number }
