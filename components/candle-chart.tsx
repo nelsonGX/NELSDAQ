@@ -1,6 +1,18 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  createChart,
+  CandlestickSeries,
+  HistogramSeries,
+  ColorType,
+  CrosshairMode,
+  type IChartApi,
+  type ISeriesApi,
+  type UTCTimestamp,
+  type CandlestickData,
+  type HistogramData,
+} from "lightweight-charts";
 
 export interface TradePoint {
   t: number; // epoch ms
@@ -9,7 +21,7 @@ export interface TradePoint {
 }
 
 interface Candle {
-  time: number;
+  time: number; // epoch ms (bucket start)
   open: number;
   high: number;
   low: number;
@@ -25,10 +37,12 @@ const INTERVALS = [
   { label: "1D", ms: 86_400_000 },
 ] as const;
 
+const UP = "#2ebd85";
+const DOWN = "#f6465d";
+
+/** Aggregate trades into OHLC buckets (only buckets that have trades). */
 function bucketize(trades: TradePoint[], bucketMs: number): Candle[] {
   if (trades.length === 0) return [];
-
-  // Aggregate trades into the buckets that actually have volume.
   const map = new Map<number, Candle>();
   for (const tr of trades) {
     const time = Math.floor(tr.t / bucketMs) * bucketMs;
@@ -42,42 +56,18 @@ function bucketize(trades: TradePoint[], bucketMs: number): Candle[] {
       c.volume += tr.q;
     }
   }
-
-  const start = Math.floor(trades[0].t / bucketMs) * bucketMs;
-  const end = Math.floor(trades[trades.length - 1].t / bucketMs) * bucketMs;
-
-  // Guard against runaway fills (e.g. a 1m interval over a huge gap): fall back
-  // to the sparse series rather than generating hundreds of thousands of candles.
-  if ((end - start) / bucketMs > 2000) {
-    return [...map.values()].sort((a, b) => a.time - b.time);
-  }
-
-  // Emit a continuous series: empty intervals become flat candles that carry the
-  // previous close forward, so the time axis has no gaps.
-  const out: Candle[] = [];
-  let prevClose = trades[0].p;
-  for (let t = start; t <= end; t += bucketMs) {
-    const c = map.get(t);
-    if (c) {
-      out.push(c);
-      prevClose = c.close;
-    } else {
-      out.push({ time: t, open: prevClose, high: prevClose, low: prevClose, close: prevClose, volume: 0 });
-    }
-  }
-  return out;
+  return [...map.values()].sort((a, b) => a.time - b.time);
 }
 
-// Default interval: aim for a readable number of candles given the data's span.
+/** Default interval: aim for a readable number of candles given the data's span. */
 function defaultIntervalIndex(trades: TradePoint[]): number {
   if (trades.length < 2) return 3; // 1h
   const span = trades[trades.length - 1].t - trades[0].t;
-  const target = 40;
+  const target = 50;
   let best = 0;
   let bestDiff = Infinity;
   INTERVALS.forEach((iv, i) => {
-    const buckets = span / iv.ms;
-    const diff = Math.abs(buckets - target);
+    const diff = Math.abs(span / iv.ms - target);
     if (diff < bestDiff) {
       bestDiff = diff;
       best = i;
@@ -86,108 +76,183 @@ function defaultIntervalIndex(trades: TradePoint[]): number {
   return best;
 }
 
-function fmtTime(ms: number, intervalMs: number): string {
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  if (intervalMs >= 86_400_000) return `${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
 function fmtFull(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-const UP = "#2ebd85";
-const DOWN = "#f6465d";
+interface Legend {
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  time: number; // epoch ms
+}
 
 export function CandleChart({ trades }: { trades: TradePoint[] }) {
   const [ivIndex, setIvIndex] = useState(() => defaultIntervalIndex(trades));
-  const [hover, setHover] = useState<number | null>(null);
-
   const interval = INTERVALS[ivIndex];
   const candles = useMemo(() => bucketize(trades, interval.ms), [trades, interval.ms]);
 
-  if (trades.length === 0) {
-    return (
-      <div className="flex h-48 items-center justify-center rounded-xl border border-dashed border-line text-sm text-muted">
-        No trades yet — the chart appears once trading starts.
-      </div>
+  const containerRef = useRef<HTMLDivElement>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const candleRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  const volRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const fittedFor = useRef<number | null>(null);
+  const [hovered, setHovered] = useState<Legend | null>(null);
+
+  // Create the chart once.
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const chart = createChart(el, {
+      width: el.clientWidth,
+      height: 340,
+      layout: {
+        background: { type: ColorType.Solid, color: "transparent" },
+        textColor: "#8b949e",
+        fontFamily:
+          "var(--font-geist-mono), ui-monospace, monospace",
+        attributionLogo: false,
+      },
+      grid: {
+        vertLines: { color: "rgba(255,255,255,0.04)" },
+        horzLines: { color: "rgba(255,255,255,0.06)" },
+      },
+      crosshair: {
+        mode: CrosshairMode.Normal,
+        vertLine: { color: "rgba(255,255,255,0.25)", labelBackgroundColor: "#1b2230" },
+        horzLine: { color: "rgba(255,255,255,0.25)", labelBackgroundColor: "#1b2230" },
+      },
+      rightPriceScale: {
+        borderColor: "rgba(255,255,255,0.08)",
+        scaleMargins: { top: 0.08, bottom: 0.28 },
+      },
+      timeScale: {
+        borderColor: "rgba(255,255,255,0.08)",
+        timeVisible: true,
+        secondsVisible: false,
+      },
+    });
+
+    const candleSeries = chart.addSeries(CandlestickSeries, {
+      upColor: UP,
+      downColor: DOWN,
+      wickUpColor: UP,
+      wickDownColor: DOWN,
+      borderVisible: false,
+    });
+
+    const volSeries = chart.addSeries(HistogramSeries, {
+      priceScaleId: "",
+      priceFormat: { type: "volume" },
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+    volSeries.priceScale().applyOptions({
+      scaleMargins: { top: 0.8, bottom: 0 },
+    });
+
+    chart.subscribeCrosshairMove((param) => {
+      if (param.time === undefined) {
+        setHovered(null);
+        return;
+      }
+      const c = param.seriesData.get(candleSeries) as CandlestickData | undefined;
+      const v = param.seriesData.get(volSeries) as HistogramData | undefined;
+      if (!c) {
+        setHovered(null);
+        return;
+      }
+      setHovered({
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        volume: v?.value ?? 0,
+        time: Number(param.time) * 1000,
+      });
+    });
+
+    chartRef.current = chart;
+    candleRef.current = candleSeries;
+    volRef.current = volSeries;
+
+    const ro = new ResizeObserver(() => {
+      chart.applyOptions({ width: el.clientWidth });
+    });
+    ro.observe(el);
+
+    return () => {
+      ro.disconnect();
+      chart.remove();
+      chartRef.current = null;
+      candleRef.current = null;
+      volRef.current = null;
+    };
+  }, []);
+
+  // Push fresh data whenever the candles change (interval switch or live update).
+  useEffect(() => {
+    const cs = candleRef.current;
+    const vs = volRef.current;
+    if (!cs || !vs) return;
+
+    cs.setData(
+      candles.map((c) => ({
+        time: (c.time / 1000) as UTCTimestamp,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+      }))
     );
-  }
+    vs.setData(
+      candles.map((c) => ({
+        time: (c.time / 1000) as UTCTimestamp,
+        value: c.volume,
+        color: c.close >= c.open ? "rgba(46,189,133,0.45)" : "rgba(246,70,93,0.45)",
+      }))
+    );
 
-  // Show the most recent ~80 candles.
-  const shown = candles.slice(-80);
-  const n = shown.length;
+    // Only auto-fit on first load and when the interval changes — not on every
+    // live refresh, so the user's zoom/pan is preserved while watching.
+    if (fittedFor.current !== ivIndex && candles.length > 0) {
+      chartRef.current?.timeScale().fitContent();
+      fittedFor.current = ivIndex;
+    }
+  }, [candles, ivIndex]);
 
-  // Geometry (SVG user units; scales responsively via viewBox).
-  const W = 760;
-  const H = 340;
-  const padL = 8;
-  const padR = 58;
-  const padT = 12;
-  const priceH = 235;
-  const volH = 50;
-  const gap = 14;
-  const plotW = W - padL - padR;
-  const slot = plotW / Math.max(n, 1);
-  const bodyW = Math.max(1, Math.min(slot * 0.7, 16));
-
-  let lo = Infinity;
-  let hi = -Infinity;
-  let volMax = 0;
-  for (const c of shown) {
-    lo = Math.min(lo, c.low);
-    hi = Math.max(hi, c.high);
-    volMax = Math.max(volMax, c.volume);
-  }
-  const range = Math.max(1, hi - lo);
-  const pricePad = range * 0.06;
-  const yMin = lo - pricePad;
-  const yMax = hi + pricePad;
-  const yPrice = (p: number) => padT + ((yMax - p) / (yMax - yMin)) * priceH;
-  const volTop = padT + priceH + gap;
-  const yVol = (v: number) => volTop + volH - (v / Math.max(volMax, 1)) * volH;
-
-  const cx = (i: number) => padL + (i + 0.5) * slot;
-
-  // Price gridlines / right-axis labels.
-  const gridLevels = 4;
-  const grid = Array.from({ length: gridLevels + 1 }, (_, i) => {
-    const p = yMax - ((yMax - yMin) * i) / gridLevels;
-    return { y: yPrice(p), label: Math.round(p).toLocaleString() };
-  });
-
-  // X-axis time labels (~5 evenly spaced).
-  const xLabelEvery = Math.max(1, Math.ceil(n / 5));
-
-  const active = hover !== null ? shown[hover] : shown[n - 1];
+  const last = candles.length > 0 ? candles[candles.length - 1] : null;
+  const active: Legend | null =
+    hovered ?? (last ? { ...last } : null);
 
   return (
     <div className="card p-4">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-3 text-xs">
           <span className="text-faint">{interval.label}</span>
-          {active && (
-            <span className="tnum flex gap-3">
-              <Readout label="O" value={active.open} prevClose={active.open} />
-              <Readout label="H" value={active.high} prevClose={active.open} />
-              <Readout label="L" value={active.low} prevClose={active.open} />
-              <Readout label="C" value={active.close} prevClose={active.open} />
-              <span className="text-zinc-500">Vol {active.volume.toLocaleString()}</span>
-              <span className="text-zinc-600">{fmtFull(active.time)}</span>
+          {active ? (
+            <span className="tnum flex flex-wrap gap-x-3 gap-y-1">
+              <Quote label="O" value={active.open} up={active.close >= active.open} />
+              <Quote label="H" value={active.high} up={active.close >= active.open} />
+              <Quote label="L" value={active.low} up={active.close >= active.open} />
+              <Quote label="C" value={active.close} up={active.close >= active.open} />
+              <span className="text-faint">Vol {active.volume.toLocaleString()}</span>
+              <span className="text-faint">{fmtFull(active.time)}</span>
             </span>
+          ) : (
+            <span className="text-faint">No trades yet</span>
           )}
         </div>
         <div className="flex gap-1">
           {INTERVALS.map((iv, i) => (
             <button
               key={iv.label}
-              onClick={() => {
-                setIvIndex(i);
-                setHover(null);
-              }}
+              onClick={() => setIvIndex(i)}
               data-active={i === ivIndex}
               className="seg-item text-xs"
             >
@@ -197,105 +262,21 @@ export function CandleChart({ trades }: { trades: TradePoint[] }) {
         </div>
       </div>
 
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        className="w-full"
-        role="img"
-        aria-label="Price candlestick chart"
-      >
-        {/* gridlines + price labels */}
-        {grid.map((g, i) => (
-          <g key={i}>
-            <line x1={padL} x2={padL + plotW} y1={g.y} y2={g.y} stroke="#ffffff10" />
-            <text x={W - padR + 6} y={g.y + 3} fontSize="10" fill="#71717a" className="tnum">
-              {g.label}
-            </text>
-          </g>
-        ))}
-
-        {/* candles */}
-        {shown.map((c, i) => {
-          const up = c.close >= c.open;
-          const color = up ? UP : DOWN;
-          const x = cx(i);
-          const yO = yPrice(c.open);
-          const yC = yPrice(c.close);
-          const top = Math.min(yO, yC);
-          const bodyH = Math.max(1, Math.abs(yC - yO));
-          return (
-            <g key={c.time}>
-              <line x1={x} x2={x} y1={yPrice(c.high)} y2={yPrice(c.low)} stroke={color} strokeWidth={1} />
-              <rect x={x - bodyW / 2} y={top} width={bodyW} height={bodyH} fill={color} />
-              <rect
-                x={x - bodyW / 2}
-                y={yVol(c.volume)}
-                width={bodyW}
-                height={Math.max(0, volTop + volH - yVol(c.volume))}
-                fill={color}
-                opacity={0.5}
-              />
-            </g>
-          );
-        })}
-
-        {/* crosshair on hover */}
-        {hover !== null && (
-          <line
-            x1={cx(hover)}
-            x2={cx(hover)}
-            y1={padT}
-            y2={volTop + volH}
-            stroke="#ffffff30"
-            strokeDasharray="3 3"
-          />
+      <div className="relative w-full" style={{ height: 340 }}>
+        <div ref={containerRef} className="absolute inset-0" />
+        {candles.length === 0 && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-muted">
+            The chart appears once trading starts.
+          </div>
         )}
-
-        {/* x-axis time labels */}
-        {shown.map((c, i) =>
-          i % xLabelEvery === 0 ? (
-            <text
-              key={`x${c.time}`}
-              x={cx(i)}
-              y={H - 4}
-              fontSize="10"
-              fill="#71717a"
-              textAnchor="middle"
-              className="tnum"
-            >
-              {fmtTime(c.time, interval.ms)}
-            </text>
-          ) : null
-        )}
-
-        {/* hover hit-areas */}
-        {shown.map((c, i) => (
-          <rect
-            key={`h${c.time}`}
-            x={padL + i * slot}
-            y={0}
-            width={slot}
-            height={H}
-            fill="transparent"
-            onMouseEnter={() => setHover(i)}
-            onMouseLeave={() => setHover(null)}
-          />
-        ))}
-      </svg>
+      </div>
     </div>
   );
 }
 
-function Readout({
-  label,
-  value,
-  prevClose,
-}: {
-  label: string;
-  value: number;
-  prevClose: number;
-}) {
+function Quote({ label, value, up }: { label: string; value: number; up: boolean }) {
   return (
-    <span className={value >= prevClose ? "text-up" : "text-down"}>
+    <span className={up ? "text-up" : "text-down"}>
       <span className="text-faint">{label}</span> {value.toLocaleString()}
     </span>
   );
