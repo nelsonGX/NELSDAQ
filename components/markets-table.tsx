@@ -109,7 +109,7 @@ export function MarketsTable({ markets }: { markets: MarketRow[] }) {
       filtered = filtered.filter((m) => (pctChange(m) ?? 0) < 0);
 
     const dir = asc ? 1 : -1;
-    return [...filtered].sort((a, b) => {
+    return filtered.toSorted((a, b) => {
       if (sortKey === "ticker") return a.ticker.localeCompare(b.ticker) * dir;
       if (sortKey === "pct") {
         const av = pctChange(a) ?? -Infinity;
@@ -138,7 +138,7 @@ export function MarketsTable({ markets }: { markets: MarketRow[] }) {
   ];
 
   return (
-    <div className="card overflow-hidden">
+    <div className="card animate-rise overflow-hidden">
       {/* Toolbar: tabs + search */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-3 py-2.5">
         <div className="flex items-center gap-1">
@@ -166,7 +166,7 @@ export function MarketsTable({ markets }: { markets: MarketRow[] }) {
               )}
               <span
                 aria-hidden
-                className="absolute inset-x-2 -bottom-[9px] h-0.5 rounded-full bg-gold opacity-0 transition-opacity group-data-[active=true]:opacity-100"
+                className="absolute inset-x-2 -bottom-[9px] h-0.5 origin-center scale-x-0 rounded-full bg-gold opacity-0 transition-[transform,opacity] duration-200 ease-out group-data-[active=true]:scale-x-100 group-data-[active=true]:opacity-100"
               />
             </button>
           ))}
@@ -199,13 +199,13 @@ export function MarketsTable({ markets }: { markets: MarketRow[] }) {
           <table className="w-full text-sm">
             <thead>
               <tr className="border-b border-line text-left text-xs text-faint">
-                <th className="w-9 py-3 pl-3" />
+                <th className="w-9 py-3 pl-3" aria-label="Favorite" />
                 <SortTh label="Market" k="ticker" active={sortKey} asc={asc} onClick={toggleSort} />
                 <SortTh label="Last Price" k="mark_price" active={sortKey} asc={asc} onClick={toggleSort} right />
                 <SortTh label="24h Change" k="pct" active={sortKey} asc={asc} onClick={toggleSort} right />
                 <SortTh label="Open Interest" k="open_interest" active={sortKey} asc={asc} onClick={toggleSort} right />
                 <th className="hidden px-4 py-3 text-right font-medium md:table-cell">Last 24h</th>
-                <th className="px-3 py-3" />
+                <th className="px-3 py-3" aria-label="Open market" />
               </tr>
             </thead>
             <tbody>
@@ -227,13 +227,16 @@ export function MarketsTable({ markets }: { markets: MarketRow[] }) {
                           e.stopPropagation();
                           toggleFav(m.ticker);
                         }}
-                        className={`text-base leading-none transition-colors ${
+                        className={`text-base leading-none transition-[color,transform] duration-150 hover:scale-110 active:scale-90 ${
                           isFav
                             ? "text-gold"
                             : "text-faint/50 hover:text-gold"
                         }`}
                       >
-                        {isFav ? "★" : "☆"}
+                        {/* key flips on toggle, remounting the glyph so the pop replays */}
+                        <span key={isFav ? "on" : "off"} className={`inline-block ${isFav ? "animate-pop" : ""}`}>
+                          {isFav ? "★" : "☆"}
+                        </span>
                       </button>
                     </td>
                     <td className="py-3 pr-4">
@@ -275,7 +278,7 @@ export function MarketsTable({ markets }: { markets: MarketRow[] }) {
                       </div>
                     </td>
                     <td className="px-3 py-3 text-right">
-                      <span className="inline-flex rounded-md bg-gold/0 px-2.5 py-1 text-xs font-semibold text-faint transition-colors group-hover:bg-gold/15 group-hover:text-gold">
+                      <span className="inline-flex translate-x-0 rounded-md bg-gold/0 px-2.5 py-1 text-xs font-semibold text-faint transition-[background-color,color,transform] duration-150 group-hover:translate-x-0.5 group-hover:bg-gold/15 group-hover:text-gold">
                         Trade
                       </span>
                     </td>

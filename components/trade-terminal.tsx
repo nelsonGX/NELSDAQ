@@ -55,6 +55,9 @@ const num = (s: string) => {
   return Number.isFinite(n) && n > 0 ? n : 0;
 };
 
+const cr = (n: number | null | undefined) =>
+  n == null ? "-" : `${n.toLocaleString()} cr`;
+
 export function TradeTerminal({
   marketId,
   ticker,
@@ -83,10 +86,15 @@ export function TradeTerminal({
 
   const qtyN = num(qty);
   const priceN = num(price);
+  const bestBid = bids[0]?.price ?? null;
+  const bestAsk = asks[0]?.price ?? null;
+  const midPrice =
+    bestBid != null && bestAsk != null ? Math.round((bestBid + bestAsk) / 2) : null;
   const dir: Dir = side === "BUY" ? 1 : -1;
   const oppositePosition = position != null && position.dir !== dir;
   const closingQty = oppositePosition ? Math.min(qtyN, position.size) : 0;
   const openingQty = qtyN - closingQty;
+  const reducingOnly = closingQty > 0 && openingQty === 0;
 
   // BUY consumes asks, SELL consumes bids.
   const restingForSide = side === "BUY" ? asks : bids;
@@ -118,22 +126,46 @@ export function TradeTerminal({
     type === "LIMIT" && priceN > 0 && (priceN < band.lo || priceN > band.hi);
   const overCash = margin > cash;
   const marketThin = type === "MARKET" && qtyN > 0 && !quote.complete;
+  const marketNoLiquidity = type === "MARKET" && qtyN > 0 && quote.filled === 0;
 
   const blocked =
     pending ||
     qtyN <= 0 ||
     overCash ||
+    marketNoLiquidity ||
     (type === "LIMIT" && priceN <= 0) ||
     limitOutOfBand;
 
   const setSizePct = (pct: number) => {
-    setQty(String(Math.max(0, Math.floor(maxQty * pct))));
+    const next = Math.floor(maxQty * pct);
+    setQty(String(maxQty > 0 ? Math.max(1, next) : 0));
   };
 
   const pickPrice = (p: number) => {
     setType("LIMIT");
     setPrice(String(p));
   };
+
+  const priceShortcuts = [
+    { label: "Mark", value: markPrice },
+    { label: side === "BUY" ? "Best ask" : "Best bid", value: side === "BUY" ? bestAsk : bestBid },
+    { label: "Mid", value: midPrice },
+  ].filter((item): item is { label: string; value: number } => item.value != null);
+
+  const orderMode =
+    closingQty > 0 && openingQty > 0
+      ? "Reduce, then open"
+      : reducingOnly
+        ? "Reduce only"
+        : position?.dir === dir
+          ? "Add"
+          : "Open";
+  const actionLabel =
+    closingQty > 0 && openingQty > 0
+      ? `Reverse to ${side === "BUY" ? "long" : "short"}`
+      : reducingOnly
+        ? `Close ${position?.dir === 1 ? "long" : "short"}`
+        : `${side === "BUY" ? "Long" : "Short"} ${ticker}`;
 
   return (
     <div className="grid gap-3 lg:grid-cols-5">
@@ -176,13 +208,19 @@ export function TradeTerminal({
         </div>
 
         {position ? (
-          <div className="flex items-center justify-between rounded-lg bg-white/[0.04] px-3 py-2 text-sm">
-            <span className={position.dir === 1 ? "text-up" : "text-down"}>
-              {position.dir === 1 ? "LONG" : "SHORT"} {position.size.toLocaleString()}
-            </span>
-            <span className="tnum text-faint">
-              entry {position.entry.toLocaleString()}
-            </span>
+          <div className="grid gap-1.5 rounded-lg bg-white/[0.04] px-3 py-2 text-sm">
+            <div className="flex items-center justify-between gap-3">
+              <span className={position.dir === 1 ? "text-up" : "text-down"}>
+                {position.dir === 1 ? "LONG" : "SHORT"} {position.size.toLocaleString()}
+              </span>
+              <span className="tnum text-faint">
+                entry {position.entry.toLocaleString()}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <span className="text-faint">Mode</span>
+              <span className="font-medium text-text">{orderMode}</span>
+            </div>
           </div>
         ) : null}
 
@@ -220,6 +258,19 @@ export function TradeTerminal({
               Allowed: {band.lo.toLocaleString()}–{band.hi.toLocaleString()} (±
               {RULES.PRICE_BAND * 100}% of mark)
             </span>
+            <div className="mt-1.5 grid grid-cols-3 gap-1.5">
+              {priceShortcuts.map((shortcut) => (
+                <button
+                  key={shortcut.label}
+                  type="button"
+                  onClick={() => pickPrice(shortcut.value)}
+                  className="seg-item min-w-0 text-center text-xs"
+                  title={cr(shortcut.value)}
+                >
+                  {shortcut.label}
+                </button>
+              ))}
+            </div>
           </label>
         ) : (
           <input type="hidden" name="price" value="" />
@@ -259,38 +310,41 @@ export function TradeTerminal({
           </div>
         </label>
 
-        {/* Leverage */}
-        <div>
-          <div className="flex items-center justify-between text-sm">
-            <span className="text-muted">Leverage</span>
-            <span className="tnum font-semibold">{leverage}×</span>
+        {openingQty > 0 ? (
+          <div>
+            <div className="flex items-center justify-between text-sm">
+              <span className="text-muted">Leverage</span>
+              <span className="tnum font-semibold">{leverage}×</span>
+            </div>
+            <input
+              aria-label="Leverage"
+              type="range"
+              min={1}
+              max={RULES.MAX_LEVERAGE}
+              step={1}
+              value={leverage}
+              onChange={(e) => setLeverage(Number(e.target.value))}
+              className="mt-2 w-full"
+            />
+            <div className="mt-1.5 flex gap-1.5">
+              {[1, 5, 10, 25].map((l) => (
+                <button
+                  key={l}
+                  type="button"
+                  onClick={() => setLeverage(l)}
+                  data-active={leverage === l}
+                  className="seg-item flex-1 text-center text-xs"
+                >
+                  {l}×
+                </button>
+              ))}
+            </div>
           </div>
-          <input
-            type="range"
-            min={1}
-            max={RULES.MAX_LEVERAGE}
-            step={1}
-            value={leverage}
-            onChange={(e) => setLeverage(Number(e.target.value))}
-            className="mt-2 w-full"
-          />
-          <div className="mt-1.5 flex gap-1.5">
-            {[1, 5, 10, 25].map((l) => (
-              <button
-                key={l}
-                type="button"
-                onClick={() => setLeverage(l)}
-                data-active={leverage === l}
-                className="seg-item flex-1 text-center text-xs"
-              >
-                {l}×
-              </button>
-            ))}
-          </div>
-        </div>
+        ) : null}
 
         {/* Live summary */}
         <dl className="space-y-1.5 rounded-lg bg-black/20 px-3 py-2.5 text-xs">
+          <Row label="Mode" value={orderMode} />
           <Row label="Order value" value={`${notional.toLocaleString()} cr`} />
           {closingQty > 0 && (
             <Row label="Closes first" value={`${closingQty.toLocaleString()} contracts`} />
@@ -304,6 +358,13 @@ export function TradeTerminal({
               value={quote.avg ? `${quote.avg.toLocaleString()} cr` : "—"}
             />
           )}
+          {type === "MARKET" && qtyN > 0 && (
+            <Row
+              label="Fillable now"
+              value={`${quote.filled.toLocaleString()} / ${qtyN.toLocaleString()}`}
+              tone={marketThin ? "warn" : undefined}
+            />
+          )}
           {openingQty > 0 && (
             <Row
               label="Margin required"
@@ -313,7 +374,7 @@ export function TradeTerminal({
           )}
           {openingQty > 0 && liqPreview != null && (
             <Row
-              label="Maintenance"
+              label="Est. liq. price"
               value={`${liqPreview.toLocaleString()} cr`}
               tone="warn"
             />
@@ -324,24 +385,30 @@ export function TradeTerminal({
         {overCash && (
           <Warn>Not enough cash for this margin. Lower size or raise leverage.</Warn>
         )}
-        {marketThin && (
+        {marketThin && !marketNoLiquidity && (
           <Warn>
             Only {quote.filled.toLocaleString()} fillable now — the rest won&apos;t
             execute.
           </Warn>
         )}
+        {marketNoLiquidity && <Warn>No resting liquidity is available for a market order.</Warn>}
 
         <button
+          type="submit"
           disabled={blocked}
           className={`btn w-full py-3 ${side === "BUY" ? "btn-up" : "btn-down"}`}
         >
           {pending
             ? "Working…"
-            : `${side === "BUY" ? "Long" : "Short"} ${ticker}${openingQty > 0 ? ` ${leverage}×` : ""}`}
+            : `${actionLabel}${openingQty > 0 ? ` ${leverage}×` : ""}`}
         </button>
 
-        {state.error && <p className="text-sm text-down">{state.error}</p>}
-        {state.ok && <p className="text-sm text-up">{state.message}</p>}
+        {state.error && (
+          <p className="animate-shake text-sm text-down">{state.error}</p>
+        )}
+        {state.ok && (
+          <p className="animate-in text-sm text-up">{state.message}</p>
+        )}
       </form>
     </div>
   );

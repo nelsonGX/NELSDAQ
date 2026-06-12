@@ -30,7 +30,7 @@ export default async function RootLayout({
     >
       <body className="min-h-full flex flex-col">
         <header className="sticky top-0 z-40 border-b border-line bg-bg/80 backdrop-blur-xl">
-          <div className="mx-auto flex w-full max-w-6xl items-center gap-3 px-4 py-3">
+          <div className="mx-auto flex w-full items-center gap-3 px-4 py-3">
             <Link href="/" className="group flex items-center gap-2">
               <span className="grid h-7 w-7 place-items-center rounded-md bg-brand text-[13px] font-black text-[var(--brand-ink)]">
                 N
@@ -66,7 +66,7 @@ export default async function RootLayout({
                     <span className="hidden text-muted lg:block">{displayName}</span>
                   </div>
                   <form action="/api/auth/logout" method="post">
-                    <button className="btn btn-ghost px-3 py-1.5 text-sm">
+                    <button type="submit" className="btn btn-ghost px-3 py-1.5 text-sm">
                       Log out
                     </button>
                   </form>
@@ -80,7 +80,7 @@ export default async function RootLayout({
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-8">
+        <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-8">
           {children}
         </main>
 

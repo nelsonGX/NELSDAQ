@@ -40,12 +40,13 @@ export default async function Home() {
       </header>
 
       <section className="grid gap-4 sm:grid-cols-3">
-        <Stat label="Net worth" value={credits(netWorth)} emphasis />
-        <Stat label="Available cash" value={credits(cash)} />
+        <Stat label="Net worth" value={credits(netWorth)} emphasis index={0} />
+        <Stat label="Available cash" value={credits(cash)} index={1} />
         <Stat
           label="Unrealized PnL"
           value={`${openUpnl >= 0 ? "+" : ""}${credits(openUpnl)}`}
           tone={positions.length === 0 ? "neutral" : openUpnl >= 0 ? "up" : "down"}
+          index={2}
         />
       </section>
 
@@ -214,17 +215,28 @@ function Landing() {
         </Link>
       </div>
       <dl className="mx-auto mt-16 grid max-w-2xl gap-4 text-left sm:grid-cols-3">
-        <Feature title="Zero-sum" body="Nothing is minted. Every credit you win comes from another trader." />
-        <Feature title="Up to 25×" body="Isolated margin, marked to market on every fill." />
-        <Feature title="1:1 with credits" body="Top up and cash out against group credits anytime." />
+        <Feature index={0} title="Zero-sum" body="Nothing is minted. Every credit you win comes from another trader." />
+        <Feature index={1} title="Up to 25×" body="Isolated margin, marked to market on every fill." />
+        <Feature index={2} title="1:1 with credits" body="Top up and cash out against group credits anytime." />
       </dl>
     </div>
   );
 }
 
-function Feature({ title, body }: { title: string; body: string }) {
+function Feature({
+  title,
+  body,
+  index = 0,
+}: {
+  title: string;
+  body: string;
+  index?: number;
+}) {
   return (
-    <div className="card p-4">
+    <div
+      className="card card-hover animate-rise p-4"
+      style={{ "--rise-delay": `${index * 70}ms` } as React.CSSProperties}
+    >
       <p className="font-semibold text-brand">{title}</p>
       <p className="mt-1 text-sm text-muted">{body}</p>
     </div>
@@ -237,16 +249,21 @@ function Stat({
   value,
   emphasis,
   tone = "neutral",
+  index = 0,
 }: {
   label: string;
   value: string;
   emphasis?: boolean;
   tone?: "neutral" | "up" | "down";
+  index?: number;
 }) {
   const toneClass =
     tone === "up" ? "text-up" : tone === "down" ? "text-down" : emphasis ? "text-text" : "text-text";
   return (
-    <div className="card card-hover p-5">
+    <div
+      className="card card-hover animate-rise p-5"
+      style={{ "--rise-delay": `${index * 70}ms` } as React.CSSProperties}
+    >
       <p className="eyebrow">{label}</p>
       <p className={`tnum mt-2 font-semibold ${emphasis ? "text-3xl" : "text-2xl"} ${toneClass}`}>
         {value}

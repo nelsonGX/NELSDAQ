@@ -30,10 +30,10 @@ export function TopupForm() {
       <p className="text-xs text-faint">
         Spends your group credits 1:1. You&apos;ll be sent to the secure payment page.
       </p>
-      <button disabled={pending} className="btn btn-primary w-full py-2.5">
+      <button type="submit" disabled={pending} className="btn btn-primary w-full py-2.5">
         {pending ? "Redirecting…" : "Top up"}
       </button>
-      {state.error && <p className="text-sm text-down">{state.error}</p>}
+      {state.error && <p className="animate-shake text-sm text-down">{state.error}</p>}
     </form>
   );
 }
@@ -57,11 +57,11 @@ export function CashoutForm() {
       <p className="text-xs text-faint">
         Converts NELSDAQ cash back to group credits 1:1.
       </p>
-      <button disabled={pending} className="btn btn-ghost w-full py-2.5">
+      <button type="submit" disabled={pending} className="btn btn-ghost w-full py-2.5">
         {pending ? "Processing…" : "Cash out"}
       </button>
-      {state.error && <p className="text-sm text-down">{state.error}</p>}
-      {state.ok && <p className="text-sm text-up">{state.message}</p>}
+      {state.error && <p className="animate-shake text-sm text-down">{state.error}</p>}
+      {state.ok && <p className="animate-in text-sm text-up">{state.message}</p>}
     </form>
   );
 }
@@ -82,11 +82,11 @@ export function LpDepositForm() {
           className="input tnum"
         />
       </label>
-      <button disabled={pending} className="btn btn-primary w-full py-2.5">
+      <button type="submit" disabled={pending} className="btn btn-primary w-full py-2.5">
         {pending ? "Depositing..." : "Deposit to LP"}
       </button>
-      {state.error && <p className="text-sm text-down">{state.error}</p>}
-      {state.ok && <p className="text-sm text-up">{state.message}</p>}
+      {state.error && <p className="animate-shake text-sm text-down">{state.error}</p>}
+      {state.ok && <p className="animate-in text-sm text-up">{state.message}</p>}
     </form>
   );
 }
@@ -107,11 +107,11 @@ export function LpWithdrawForm() {
           className="input tnum"
         />
       </label>
-      <button disabled={pending} className="btn btn-ghost w-full py-2.5">
+      <button type="submit" disabled={pending} className="btn btn-ghost w-full py-2.5">
         {pending ? "Withdrawing..." : "Withdraw from LP"}
       </button>
-      {state.error && <p className="text-sm text-down">{state.error}</p>}
-      {state.ok && <p className="text-sm text-up">{state.message}</p>}
+      {state.error && <p className="animate-shake text-sm text-down">{state.error}</p>}
+      {state.ok && <p className="animate-in text-sm text-up">{state.message}</p>}
     </form>
   );
 }

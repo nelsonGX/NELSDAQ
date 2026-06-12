@@ -280,8 +280,61 @@ function liquidatePosition(pos: Position, equity: number): void {
   if (equity > 0) addFund(Math.round(equity));
 }
 
+type LiquidatedExposure = { dir: Dir; qty: number };
+type LiquidationSurvivor = { pos: Position; equity: number; maintenance: number; profitable: boolean };
+
+function autoDeleverageSurvivor(survivor: LiquidationSurvivor, qty: number, price: number): number {
+  const closeQ = Math.min(qty, Math.abs(survivor.pos.size));
+  if (closeQ <= 0) return 0;
+
+  const oldQty = Math.abs(survivor.pos.size);
+  const remainingQty = oldQty - closeQ;
+  const proportionalRelease = Math.max(0, Math.floor((survivor.equity * closeQ) / oldQty));
+  const released =
+    remainingQty === 0
+      ? Math.max(0, Math.round(survivor.equity))
+      : Math.min(
+          proportionalRelease,
+          Math.max(0, survivor.equity - maintenanceMargin(remainingQty, price) - 1)
+        );
+
+  if (released > 0) {
+    applyCashDelta(
+      survivor.pos.user_sub,
+      released,
+      "LIQUIDATION_ADL",
+      String(survivor.pos.market_id),
+      `Auto-deleveraged ${closeQ} @ ${price}`
+    );
+  }
+
+  survivor.equity = Math.max(0, survivor.equity - released);
+  survivor.pos = {
+    ...survivor.pos,
+    size: remainingQty === 0 ? 0 : sign(survivor.pos.size) * remainingQty,
+    equity: remainingQty === 0 ? 0 : survivor.equity,
+  };
+  if (remainingQty === 0) cancelCloseOrdersForPosition(survivor.pos.user_sub, survivor.pos.market_id);
+  return closeQ;
+}
+
+function autoDeleverageOpposite(
+  survivors: LiquidationSurvivor[],
+  liquidated: LiquidatedExposure[],
+  price: number
+): void {
+  for (const liq of liquidated) {
+    let remaining = liq.qty;
+    for (const survivor of survivors) {
+      if (remaining <= 0) break;
+      if (survivor.pos.size === 0 || sign(survivor.pos.size) !== -liq.dir) continue;
+      remaining -= autoDeleverageSurvivor(survivor, remaining, price);
+    }
+  }
+}
+
 function applyHaircut(
-  survivors: { pos: Position; equity: number; maintenance: number; profitable: boolean }[],
+  survivors: LiquidationSurvivor[],
   amount: number,
   onlyProfitable: boolean
 ): number {
@@ -308,7 +361,8 @@ function applyMarkMoveAndLiquidations(
     .prepare("SELECT * FROM positions WHERE market_id = ? AND size <> 0")
     .all(marketId) as Position[];
 
-  const survivors: { pos: Position; equity: number; maintenance: number; profitable: boolean }[] = [];
+  const survivors: LiquidationSurvivor[] = [];
+  const liquidated: LiquidatedExposure[] = [];
   let liquidations = 0;
   let deficit = 0;
   for (const pos of positions) {
@@ -319,10 +373,12 @@ function applyMarkMoveAndLiquidations(
 
     if (equity <= 0) {
       liquidations += 1;
+      liquidated.push({ dir, qty });
       liquidatePosition(pos, 0);
       deficit += -equity;
     } else if (equity <= maintenance && !protectedSubs.has(pos.user_sub)) {
       liquidations += 1;
+      liquidated.push({ dir, qty });
       liquidatePosition(pos, Math.max(0, equity));
     } else {
       survivors.push({
@@ -350,9 +406,8 @@ function applyMarkMoveAndLiquidations(
     }
     deficit -= spendFund(deficit);
   }
-  if (deficit > 0) {
-    addFund(deficit);
-  }
+
+  autoDeleverageOpposite(survivors, liquidated, newMark);
 
   for (const survivor of survivors) {
     writePosition({
@@ -371,20 +426,43 @@ function liquidateBreachedPositions(marketId: number, mark: number, protectedSub
 
   let liquidations = 0;
   let deficit = 0;
+  const survivors: LiquidationSurvivor[] = [];
+  const liquidated: LiquidatedExposure[] = [];
   for (const pos of positions) {
-    if (protectedSubs.has(pos.user_sub)) continue;
     const qty = Math.abs(pos.size);
+    const dir = sign(pos.size);
+    if (protectedSubs.has(pos.user_sub)) {
+      survivors.push({
+        pos,
+        equity: pos.equity,
+        maintenance: maintenanceMargin(qty, mark),
+        profitable: false,
+      });
+      continue;
+    }
     if (pos.equity <= maintenanceMargin(qty, mark)) {
       liquidations += 1;
+      liquidated.push({ dir, qty });
       liquidatePosition(pos, Math.max(0, pos.equity));
       if (pos.equity < 0) deficit += -pos.equity;
+    } else {
+      survivors.push({
+        pos,
+        equity: pos.equity,
+        maintenance: maintenanceMargin(qty, mark),
+        profitable: false,
+      });
     }
   }
   if (deficit > 0) {
     deficit -= spendFund(deficit);
   }
-  if (deficit > 0) {
-    addFund(deficit);
+  autoDeleverageOpposite(survivors, liquidated, mark);
+  for (const survivor of survivors) {
+    writePosition({
+      ...survivor.pos,
+      equity: survivor.equity,
+    });
   }
   return liquidations;
 }
@@ -781,6 +859,21 @@ export function placeOrder(userSub: string, input: PlaceOrderInput): PlaceOrderR
         new Set([maker.user_sub, userSub])
       );
       mark = execPrice;
+
+      if (maker.role === "CLOSE") {
+        const makerPos = getPosition(maker.user_sub, marketId);
+        if (!makerPos || makerPos.size === 0 || sign(makerPos.size) === sideDir(maker.side)) {
+          db.prepare("UPDATE orders SET status = 'CANCELLED' WHERE id = ?").run(maker.id);
+          continue;
+        }
+        qty = Math.min(qty, Math.abs(makerPos.size));
+      }
+      if (order.role === "CLOSE") {
+        const orderPos = getPosition(userSub, marketId);
+        if (!orderPos || orderPos.size === 0 || sign(orderPos.size) === orderDir) break;
+        qty = Math.min(qty, Math.abs(orderPos.size));
+      }
+      if (qty <= 0) break;
 
       const makerFilled = settleParticipant(maker, qty, execPrice);
       const takerFilled = settleParticipant(order, makerFilled, execPrice);

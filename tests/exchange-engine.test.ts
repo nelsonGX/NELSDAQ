@@ -75,6 +75,16 @@ function invariantTotalValue(expected: number): void {
 function assertExchangeInvariants(expectedTotal = 30_000): void {
   invariantTotalValue(expectedTotal);
 
+  const unbalancedMarkets = db
+    .prepare(
+      `SELECT market_id, COALESCE(SUM(size), 0) AS net
+       FROM positions
+       GROUP BY market_id
+       HAVING net <> 0`
+    )
+    .all() as unknown[];
+  assert.deepEqual(unbalancedMarkets, []);
+
   const negativeBalances = db
     .prepare("SELECT user_sub, cash FROM balances WHERE cash < 0")
     .all() as { user_sub: string; cash: number }[];
@@ -494,6 +504,30 @@ test("wide price moves liquidate breached positions instead of rejecting", () =>
   assert.equal((db.prepare("SELECT mark_price FROM markets WHERE id = ?").get(marketId) as { mark_price: number }).mark_price, 120);
   assert.deepEqual(positions().filter((p) => p.user_sub === "alice"), []);
   assert.equal(totals().total, 30_000);
+  assertExchangeInvariants();
+});
+
+test("liquidated close orders cannot open orphan counterparty exposure", () => {
+  const marketId = market();
+  removeLpQuotes(marketId);
+  openLimit("alice", marketId, "SELL", 100, 20, 25);
+  openLimit("bob", marketId, "BUY", 100, 20, 25);
+  removeLpQuotes(marketId);
+  openLimit("cara", marketId, "BUY", 80, 20, 25);
+  removeLpQuotes(marketId);
+
+  const close = placeOrder("bob", {
+    marketId,
+    side: "SELL",
+    role: "CLOSE",
+    type: "LIMIT",
+    price: 80,
+    quantity: 20,
+  });
+
+  assert.equal(close.liquidations, 1);
+  assert.equal(close.filled, 0);
+  assert.deepEqual(positions().filter((p) => p.user_sub !== "__NELSDAQ_HOUSE__"), []);
   assertExchangeInvariants();
 });
 

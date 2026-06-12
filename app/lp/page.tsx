@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 import { getCurrentUser } from "@/lib/auth/session";
-import { getCashBalance } from "@/lib/exchange/queries";
+import { getCashBalance, getInsuranceFund } from "@/lib/exchange/queries";
 import { getLpPoolView } from "@/lib/exchange/engine";
 import { credits } from "@/lib/format";
 import { LpDepositForm, LpWithdrawForm } from "@/components/wallet-forms";
@@ -12,7 +12,12 @@ export default async function LpPage() {
 
   const cash = getCashBalance(user.sub);
   const lp = getLpPoolView(user.sub);
+  const insuranceFund = getInsuranceFund();
   const userSharePct = lp.totalShares > 0 ? (lp.userShares / lp.totalShares) * 100 : 0;
+  const userLpValue =
+    lp.totalShares > 0 ? Math.floor((lp.poolValue * lp.userShares) / lp.totalShares) : 0;
+  const userWithdrawable =
+    lp.totalShares > 0 ? Math.min(userLpValue, Math.floor((lp.withdrawable * lp.userShares) / lp.totalShares)) : 0;
 
   return (
     <div className="space-y-6">
@@ -29,8 +34,9 @@ export default async function LpPage() {
         </div>
       </header>
 
-      <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
         <Stat label="Pool value" value={credits(lp.poolValue)} emphasis />
+        <Stat label="Your LP value" value={credits(userLpValue)} />
         <Stat label="Free cash" value={credits(lp.freeCash)} />
         <Stat label="Reserved margin" value={credits(lp.reserved)} />
         <Stat label="Position equity" value={credits(lp.equity)} />
@@ -44,7 +50,8 @@ export default async function LpPage() {
             <Row label="Your shares" value={credits(lp.userShares)} />
             <Row label="Total shares" value={credits(lp.totalShares)} />
             <Row label="Pool share" value={`${userSharePct.toFixed(2)}%`} />
-            <Row label="Withdrawable now" value={credits(Math.min(lp.userShares, lp.withdrawable))} />
+            <Row label="Current LP value" value={credits(userLpValue)} />
+            <Row label="Withdrawable now" value={credits(userWithdrawable)} />
           </dl>
         </div>
 
@@ -68,6 +75,11 @@ export default async function LpPage() {
       <section className="rounded-xl border border-warn/25 bg-warn/[0.07] px-4 py-3 text-xs text-warn/90">
         LP capital backs the internal quote account. It can be used as margin for fills and can lose money when
         traders trade against it.
+      </section>
+
+      <section className="rounded-xl border border-line bg-white/[0.03] px-4 py-3 text-xs text-faint">
+        Insurance fund: <span className="tnum text-text">{credits(insuranceFund)}</span>. Liquidation margin goes here
+        first and can be spent to cover bad debt.
       </section>
     </div>
   );

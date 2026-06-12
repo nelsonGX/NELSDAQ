@@ -97,10 +97,14 @@ body {
   }
 
   .card-hover {
-    transition: border-color 0.15s ease, background-color 0.15s ease;
+    transition: border-color 0.15s ease, background-color 0.15s ease,
+      transform 0.18s cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 0.18s ease;
   }
   .card-hover:hover {
     border-color: var(--line-strong);
+    transform: translateY(-2px);
+    box-shadow: 0 10px 30px -12px rgba(0, 0, 0, 0.6);
   }
 
   /* Buttons */
@@ -114,12 +118,17 @@ body {
     line-height: 1;
     padding: 0.6rem 1rem;
     transition: background-color 0.15s ease, border-color 0.15s ease,
-      color 0.15s ease, opacity 0.15s ease, transform 0.05s ease;
+      color 0.15s ease, opacity 0.15s ease, box-shadow 0.15s ease,
+      transform 0.12s cubic-bezier(0.22, 1, 0.36, 1);
     cursor: pointer;
     white-space: nowrap;
   }
-  .btn:active {
-    transform: translateY(0.5px);
+  .btn:hover:not(:disabled) {
+    transform: translateY(-1px);
+  }
+  .btn:active:not(:disabled) {
+    transform: translateY(0.5px) scale(0.985);
+    transition-duration: 0.04s;
   }
   .btn:disabled {
     opacity: 0.5;
@@ -224,11 +233,15 @@ body {
     font-size: 0.8125rem;
     font-weight: 600;
     color: var(--muted);
-    transition: background-color 0.15s ease, color 0.15s ease;
+    transition: background-color 0.15s ease, color 0.15s ease,
+      transform 0.1s ease;
     cursor: pointer;
   }
   .seg-item:hover {
     color: var(--text);
+  }
+  .seg-item:active {
+    transform: scale(0.95);
   }
   .seg-item[data-active="true"] {
     background: var(--surface-3);
@@ -247,4 +260,79 @@ body {
 /* Range slider accent */
 input[type="range"] {
   accent-color: var(--brand);
+}
+
+/* ── Interaction animations ─────────────────────────────────────── */
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes pop {
+  0% {
+    transform: scale(0.6);
+  }
+  55% {
+    transform: scale(1.28);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes shake {
+  0%, 100% {
+    transform: translateX(0);
+  }
+  20% {
+    transform: translateX(-5px);
+  }
+  40% {
+    transform: translateX(5px);
+  }
+  60% {
+    transform: translateX(-3px);
+  }
+  80% {
+    transform: translateX(3px);
+  }
+}
+
+/* Entrance for cards / panels. Honors an optional --rise-delay for staggering. */
+.animate-rise {
+  animation: rise 0.4s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: var(--rise-delay, 0ms);
+}
+
+/* Quick reveal for inline status messages (errors, confirmations). */
+.animate-in {
+  animation: rise 0.22s ease-out both;
+}
+
+/* Bounce used when a toggle flips on (e.g. favoriting a market). */
+.animate-pop {
+  animation: pop 0.32s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+/* Error nudge for rejected actions / invalid input. */
+.animate-shake {
+  animation: shake 0.4s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+/* Respect users who prefer reduced motion: keep state changes, drop the motion. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
